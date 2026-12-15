@@ -2,7 +2,7 @@
 name = "sqlite_bench"
 version = "0.1.0"
 kind = "executable"
-ceesafec = ">=0.95.15"
+ceesafec = ">=0.95.98"
 
 [dependencies]
 sqlite = { path = ".." }
