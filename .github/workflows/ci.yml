@@ -72,8 +72,9 @@ jobs:
           got = hashlib.sha256(open(name, "rb").read()).hexdigest()
           sys.exit(0 if got == want else f"{name}: sha256 {got}, SHA256SUMS says {want}")
           EOF
+          # The Windows images have no unzip on PATH: Python unpacks the zips.
           case "${{ matrix.ceesafec }}" in
-            *.zip) unzip -q "${{ matrix.ceesafec }}" ;;
+            *.zip) python3 -m zipfile -e "${{ matrix.ceesafec }}" . ;;
             *) tar -xzf "${{ matrix.ceesafec }}" ;;
           esac
           dir=$(dirname "$(find "$PWD" -name 'ceesafec' -type f -o -name 'ceesafec.exe' -type f | head -1)")
@@ -95,7 +96,7 @@ jobs:
           done
           python3 -c "import hashlib, sys; got = hashlib.sha3_256(open(sys.argv[1], 'rb').read()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f'{sys.argv[1]}: sha3-256 {got}')" \
             "$zip" "${{ matrix.sqlite_sha3 }}"
-          unzip -q -o "$zip"
+          python3 -m zipfile -e "$zip" .
           dir=$(dirname "$(find "$PWD" -name 'sqlite3' -type f -o -name 'sqlite3.exe' -type f | head -1)")
           chmod +x "$dir"/sqlite3* || true
           if [ "$RUNNER_OS" = Windows ]; then dir=$(cygpath -w "$dir"); fi
