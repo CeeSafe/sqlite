@@ -181,8 +181,10 @@ public struct Connection {
     /// name give a private database, as in SQLite: here a file of its own, removed when the connection closes.
     public fn open(path: OsStringView) -> Result<Connection, SqliteError> => Connection.openWaiting(path, 0);
 
-    /// Opens a connection whose busy timeout is `busyTimeout` milliseconds, which opening waits for too.
-    fn openWaiting(path: OsStringView, busyTimeout: i64) -> Result<Connection, SqliteError> {
+    /// `open`, with the connection's busy timeout set to `busyTimeout` milliseconds from the start. Opening reads the
+    /// file under a lock, so `open`, whose timeout is 0, fails with `SqliteError.Busy` while another connection
+    /// commits; this waits for that lock too.
+    public fn openWaiting(path: OsStringView, busyTimeout: i64) -> Result<Connection, SqliteError> {
         if (path.toByteStringView().startsWith("file:")) {
             return Err(unsupported("URI file names are not supported; give a file's path"));
         }
@@ -198,11 +200,21 @@ public struct Connection {
     /// file must exist, and a statement that would write it fails with `SqliteError.ReadOnly`. A database file
     /// this process may not write is opened so by `open` too. In WAL mode the `-shm` and the log are opened for
     /// writing when they can be, as SQLite opens them, and for reading otherwise.
-    public fn openReadOnly(path: OsStringView) -> Result<Connection, SqliteError> {
+    public fn openReadOnly(path: OsStringView) -> Result<Connection, SqliteError> =>
+        Connection.openReadOnlyWaiting(path, 0);
+
+    /// `openReadOnly`, with the connection's busy timeout set to `busyTimeout` milliseconds from the start, which
+    /// opening waits for too (see `openWaiting`).
+    public fn openReadOnlyWaiting(path: OsStringView, busyTimeout: i64) -> Result<Connection, SqliteError> {
         if (path.toByteStringView().startsWith("file:")) {
             return Err(unsupported("URI file names are not supported; give a file's path"));
         }
-        return Ok(Connection { session: Session.openWith(path, 0, true)?, scripts: Vector<SplitScript>.create() });
+        return Ok(
+            Connection {
+                session: Session.openWith(path, busyTimeout.max(0), true)?,
+                scripts: Vector<SplitScript>.create(),
+            },
+        );
     }
 
     /// Closes the connection, rolling back a transaction it left open.

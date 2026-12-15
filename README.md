@@ -516,7 +516,9 @@ The port fixes what was wrong in the source instead of copying it. Each item has
   waiting would deadlock with that writer waiting for it to leave; a COMMIT that cannot get EXCLUSIVE leaves the
   transaction open, to be tried again; a statement outside BEGIN whose commit cannot is rolled back. A checkout
   with every connection of the pool out waits for one to come back, up to the same timeout (`recvTimeout`, no
-  longer a polling loop that spun a core).
+  longer a polling loop that spun a core). Opening reads the file under a lock too, so `open` and `openReadOnly` fail
+  at once while another connection commits; `openWaiting(path, ms)` and `openReadOnlyWaiting(path, ms)` open with the
+  busy timeout already set, and wait (`locksOpeningWaitsForItsBusyTimeout`).
 - **`:memory:` is a database of the connection's own**, as in SQLite, not a file of that name: here a private file
   removed when the connection closes (the C# shared one in-memory database among every `:memory:` connection);
   `file:` URIs are refused.

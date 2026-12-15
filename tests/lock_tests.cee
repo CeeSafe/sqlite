@@ -117,6 +117,52 @@ fn locksSqliteHoldingExclusiveMakesThisEngineWait() -> Result<void, TestFailure>
     return expectIntact(path);
 }
 
+fn openedWaiting(path: StringView, readOnly: bool, busyTimeout: i64) -> Result<Connection, SqliteError> =>
+    if (readOnly) Connection.openReadOnlyWaiting(path, busyTimeout) else Connection.openWaiting(path, busyTimeout);
+
+fn openIsLocked(result: Result<Connection, SqliteError>) -> bool => match (result) {
+    Err(SqliteError.Busy(m)) => m.view().equals("database is locked"),
+    _ => false,
+};
+
+/// Opening reads the file under a lock: while sqlite3 holds BEGIN EXCLUSIVE, `open` and `openReadOnly` fail at once,
+/// and `openWaiting` and `openReadOnlyWaiting` wait up to their busy timeout, which the connection then keeps.
+@test
+fn locksOpeningWaitsForItsBusyTimeout() -> Result<void, TestFailure> {
+    let path = "out/lock-opening.db";
+    let marker = "out/lock-opening.marker";
+    for (round in 0..2) {
+        let readOnly = round == 1;
+        lockFixture(path, marker)?;
+        let touch = shellTouch(marker);
+        let sleep = shellSleep("1.5");
+        let shell = sqliteInBackground(
+            path,
+            ["BEGIN EXCLUSIVE", "INSERT INTO t VALUES (2)", touch.view(), sleep.view(), "COMMIT"][..],
+        );
+        waitForFile(marker)?;
+        let atOnce = if (readOnly) Connection.openReadOnly(path) else Connection.open(path);
+        Check.isTrue(openIsLocked(atOnce), "no timeout: database is locked at once")?;
+        let start = Timer.now();
+        Check.isTrue(openIsLocked(openedWaiting(path, readOnly, 200)), "a short timeout runs out")?;
+        let waited = Timer.now() - start;
+        Check.isTrue(waited >= 190 && waited < 1400, "the wait is the busy timeout")?;
+        var connection = openedWaiting(path, readOnly, 10000)!;
+        Check.isTrue(rowsOfT(mut connection)! is Some(SqliteValue.Integer(2)), "opened after sqlite3's commit")?;
+        let none = Params.create();
+        Check.isTrue(
+            connection.scalar("PRAGMA busy_timeout", borrow none)! is Some(SqliteValue.Integer(10000)),
+            "the connection keeps the timeout",
+        )?;
+        Check.isTrue(
+            connection.executeScript("INSERT INTO t VALUES (3)").isErr() == readOnly,
+            "only a read-only connection refuses to write",
+        )?;
+        Check.isTrue(shell.join() == 0, "the shell committed")?;
+    }
+    return expectIntact(path);
+}
+
 /// The reverse: while this engine's transaction has written (RESERVED), sqlite3 reads the last commit and cannot
 /// write; while it holds BEGIN EXCLUSIVE sqlite3 cannot read either; after COMMIT sqlite3 sees the rows.
 @test
