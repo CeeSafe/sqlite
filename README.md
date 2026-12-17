@@ -674,8 +674,17 @@ Choices where the C# concept does not fit CeeSafe:
   says whether that rollback worked. A `PooledConnection` gives its connection back when dropped.
   `transaction(work)` takes a function rather than handing out a transaction object, so a transaction cannot
   outlive its scope or be forgotten open.
-- **No async methods.** The engine is in-process and synchronous; the C#'s async methods ran synchronously too.
-  Tasks can use a pool from a worker thread.
+- **Async code** (`src/async.cee`, decision 0002, `tests/async_tests.cee`): the engine is in-process and
+  synchronous (the C#'s async methods ran synchronously too), and async code calls it through a thin layer.
+  `AsyncConnection` (`open`, `openWaiting`, `openReadOnly`, `of`, `intoBlocking`, and `execute`, `query`, `scalar`,
+  `executeScript`, `begin`, `commit`, `rollback`, `transaction`, `close`, awaited) runs each call on a worker thread
+  through `Async.blocking`; `transaction(work)` runs all of `work` on one worker, so it never waits on other tasks.
+  A task cancelled while its statement runs interrupts it (`InterruptHandle`), so `Async.timeout` around a slow
+  query returns soon after its deadline; the task still waits for the worker to stop. `pool.checkoutAsync()` waits
+  for a free connection with `recvAsync`, holding no thread, up to the busy timeout, and gives an
+  `AsyncPooledConnection`: `release()` gives it back rolled back; a drop (which in async code may not do I/O) gives
+  it back as it is, and the next checkout, async or not, rolls it back. A statement still runs on one thread from
+  start to end, and waits for another connection's lock there.
 - **SQL text and messages are bytes**, as SQLite's are: `executeBytes`, `queryBytes`, `scalarBytes` and
   `executeScriptBytes` take a `ByteStringView`, and `execute`, `query`, `scalar` and `executeScript` a `StringView`;
   `QueryResult.columns` are `ByteString`s, and `SqliteError.message()` is a `ByteStringView` (`messageText()` gives

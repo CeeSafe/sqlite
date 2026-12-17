@@ -89,6 +89,13 @@ public struct ConnectionPool {
         var connection = found ?? {
             return Err(SqliteError.Busy(ownedMessage("every connection of the pool is in use")));
         };
+        // One an `AsyncPooledConnection` gave back inside a transaction (its drop may not do I/O) is rolled back here.
+        if (connection.inTransaction()) {
+            if (connection.rollback() is Err(e)) {
+                let _ = this.opened.get().fetchSub(1);
+                return Err(e);
+            }
+        }
         connection.setBusyTimeout(this.busyTimeout);
         return Ok(PooledConnection { connection: connection, home: this.idle.clone(), opened: this.opened.clone() });
     }

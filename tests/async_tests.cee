@@ -1,0 +1,185 @@
+// The async layer (decision 0002): AsyncConnection, the pool's checkoutAsync, and cancellation interrupting a
+// statement. Answers are compared with the sqlite3 shell's where it can give them.
+
+fn asyncCount(c: borrow mut Connection, sql: StringView) -> i64? {
+    let none = Params.create();
+    return match (c.scalar(sql, borrow none)) {
+        Ok(Some(SqliteValue.Integer(n))) => n,
+        _ => null,
+    };
+}
+
+fn insertTen(c: borrow mut Connection) -> Result<i64, SqliteError> {
+    c.executeScript("INSERT INTO t SELECT value FROM json_each('[1,2,3,4,5,6,7,8,9,10]')")?;
+    return Ok(c.changes());
+}
+
+fn asyncInsertThenFail(c: borrow mut Connection) -> Result<i64, SqliteError> {
+    c.executeScript("INSERT INTO t VALUES (99)")?;
+    return Err(SqliteError.Sql(ownedMessage("no")));
+}
+
+async fn useAsyncConnection(path: StringView) -> Result<String, SqliteError> {
+    var db = await AsyncConnection.open(OsStringView.fromText(path))?;
+    await db.executeScript("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+    var params = Params.create();
+    params.add(SqliteValue.Integer(3))?;
+    let changed = await db.execute("INSERT INTO t VALUES (?)", borrow params)?;
+    let none = Params.create();
+    let total = await db.scalar("SELECT sum(x) FROM t", borrow none)?;
+    let ten = await db.transaction<i64>(insertTen)?;
+    let failed = await db.transaction<i64>(asyncInsertThenFail);
+    await db.begin()?;
+    await db.execute("DELETE FROM t WHERE x > 5", borrow none)?;
+    let inside = db.inTransaction();
+    await db.rollback()?;
+    let rows = await db.query("SELECT count(*), sum(x) FROM t", borrow none)?;
+    var out = String.create();
+    out.appendNumber(truncate<u64>(changed))?;
+    out.append(if (total is Some(SqliteValue.Integer(6))) "|6" else "|?")?;
+    out.append(if (ten == 10) "|10" else "|?")?;
+    out.append(if (failed is Err(SqliteError.Sql(_))) "|failed" else "|?")?;
+    out.append(if (inside && !db.inTransaction()) "|rolled back\n" else "|?\n")?;
+    out.append(listText(borrow rows).view())?;
+    await db.close()?;
+    return Ok(out);
+}
+
+@test
+fn anAsyncConnectionAnswersAsAConnectionDoes() -> Result<void, TestFailure> {
+    let path = "out/async-connection.db";
+    freshPath(path);
+    let shown = Async.run(useAsyncConnection(path))!;
+    Check.equalText("1|6|10|failed|rolled back\n13|61\n", shown.view())?;
+    // The file it wrote is sound, with the rows sqlite3 sees.
+    Check.equalText("13|61\n", askSqlite(path, "SELECT count(*), sum(x) FROM t")?.view())?;
+    return expectIntact(path);
+}
+
+const SLOW_QUERY: StringView =
+    "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 100000000) SELECT count(*) FROM r";
+
+/// What a slow query under `Async.timeout(50)` gives, how long it took, and whether the connection then works.
+async fn timedOutQuery() -> Result<String, SqliteError> {
+    var db = await AsyncConnection.open(":memory:")?;
+    await db.executeScript("CREATE TABLE t(x); BEGIN; INSERT INTO t VALUES (1)")?;
+    let none = Params.create();
+    let started = Timer.now();
+    let result = await Async.timeout(50, SqliteError.Busy(ownedMessage("timed out")), async () => await db.query(SLOW_QUERY, borrow none));
+    let took = Timer.now() - started;
+    var out = String.create();
+    out.append(match (result) {
+        Err(SqliteError.Interrupted) => "interrupted",
+        Err(SqliteError.Busy(_)) => "timed out",
+        Err(_) => "another error",
+        Ok(_) => "finished",
+    })?;
+    out.append(if (took < 5000) "|soon" else "|late")?;
+    // A read was interrupted: the transaction and its row stay, as in SQLite.
+    out.append(if (db.inTransaction()) "|in transaction" else "|no transaction")?;
+    let count = await db.scalar("SELECT count(*) FROM t", borrow none)?;
+    out.append(if (count is Some(SqliteValue.Integer(1))) "|1" else "|?")?;
+    await db.close()?;
+    return Ok(out);
+}
+
+@test
+fn aCancelledQueryIsInterrupted() -> Result<void, TestFailure> {
+    let shown = Async.run(timedOutQuery())!;
+    // The body's own error comes back once it was cancelled and awaited (Async.timeout keeps a late result, and
+    // turns an Err into its timedOut value).
+    Check.equalText("timed out|soon|in transaction|1", shown.view())?;
+    return Ok();
+}
+
+/// A pool of one: one task holds the connection 50 ms while another waits for it with checkoutAsync. On one
+/// thread (`Async.run`) this finishes only if the waiting task holds no thread.
+async fn twoTasksShareAPoolOfOne(pool: borrow ConnectionPool) -> Result<String, AsyncError> {
+    var holderDone = false;
+    var waiterGot = false;
+    let _ = await Async.all(
+        async () => {
+            var lease = match (await pool.checkoutAsync()) {
+                Ok(l) => l,
+                Err(_) => { return Ok(); }
+            };
+            let _ = await lease.get().executeScript("INSERT INTO t VALUES (1)");
+            await Timer.sleep(50)?;
+            holderDone = true;
+            let _ = await lease.release();
+            return Ok();
+        },
+        async () => {
+            await Timer.sleep(5)?;
+            if (await pool.checkoutAsync() is Ok(l)) {
+                var lease = l;
+                let none = Params.create();
+                waiterGot = (await lease.get().scalar("SELECT count(*) FROM t", borrow none)) is Ok(Some(SqliteValue.Integer(1)));
+            }
+            return Ok();
+        },
+    );
+    var out = String.create();
+    out.append(if (holderDone) "held" else "?")!;
+    out.append(if (waiterGot) "|waited" else "|?")!;
+    // Nobody gives it back now: a checkout fails after the busy timeout.
+    let _keep = await pool.checkoutAsync();
+    let late = await pool.checkoutAsync();
+    out.append(if (late is Err(SqliteError.Busy(_))) "|busy" else "|?")!;
+    return Ok(out);
+}
+
+@test
+fn checkoutAsyncWaitsWithoutAThread() -> Result<void, TestFailure> {
+    let path = "out/async-pool.db";
+    freshPath(path);
+    var pool = ConnectionPool.open(path, 1)!;
+    pool.setBusyTimeout(200);
+    {
+        var c = pool.checkout()!;
+        c.get().executeScript("CREATE TABLE t(x)")!;
+    }
+    let shown = Async.run(twoTasksShareAPoolOfOne(borrow pool))!;
+    Check.equalText("held|waited|busy", shown.view())?;
+    return expectIntact(path);
+}
+
+async fn dropInsideATransaction(pool: borrow ConnectionPool) -> Result<bool, SqliteError> {
+    {
+        var lease = await pool.checkoutAsync()?;
+        await lease.get().begin()?;
+        await lease.get().executeScript("INSERT INTO t VALUES (7)")?;
+        // Dropped here with its transaction open.
+    }
+    var next = await pool.checkoutAsync()?;
+    let none = Params.create();
+    let count = await next.get().scalar("SELECT count(*) FROM t", borrow none)?;
+    return Ok(!next.get().inTransaction() && count is Some(SqliteValue.Integer(0)));
+}
+
+@test
+fn aDroppedAsyncLeaseComesBackRolledBack() -> Result<void, TestFailure> {
+    let path = "out/async-pool-drop.db";
+    freshPath(path);
+    var pool = ConnectionPool.open(path, 1)!;
+    {
+        var c = pool.checkout()!;
+        c.get().executeScript("CREATE TABLE t(x)")!;
+    }
+    Check.isTrue(Async.run(dropInsideATransaction(borrow pool))!, "rolled back at the next async checkout")?;
+    {
+        // And through the blocking checkout too.
+        let _ = Async.run(leaveOneOpen(borrow pool));
+        var c = pool.checkout()!;
+        Check.isTrue(!c.get().inTransaction(), "not in a transaction")?;
+        Check.isTrue(asyncCount(c.get(), "SELECT count(*) FROM t") == Some(0i64), "rolled back at a blocking checkout")?;
+    }
+    return expectIntact(path);
+}
+
+async fn leaveOneOpen(pool: borrow ConnectionPool) -> Result<void, SqliteError> {
+    var lease = await pool.checkoutAsync()?;
+    await lease.get().begin()?;
+    await lease.get().executeScript("INSERT INTO t VALUES (8)")?;
+    return Ok();
+}

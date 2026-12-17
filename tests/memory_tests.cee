@@ -159,6 +159,14 @@ fn sharedMemoryConnectionsAreKeptApartByFileLocks() -> Result<void, TestFailure>
 
 @test
 fn aPoolSharesASharedMemoryDatabase() -> Result<void, TestFailure> {
+    let result = poolOfASharedMemoryDatabase();
+    // The pool's connections were dropped, which lets go without I/O: the sweep removes the file.
+    sweepSharedMemoryNow();
+    Check.isTrue(sharedMemoryUsers("mt-pool")!.isNull(), "the pool let go")?;
+    return result;
+}
+
+fn poolOfASharedMemoryDatabase() -> Result<void, TestFailure> {
     // Private forms are refused: their connections would share nothing.
     for (name in [":memory:", "", "file::memory:", "file:mt-pool?mode=memory"]) {
         Check.isTrue(ConnectionPool.open(name, 2) is Err(SqliteError.Unsupported(_)), name)?;
@@ -202,7 +210,7 @@ fn aPoolSharesASharedMemoryDatabase() -> Result<void, TestFailure> {
 fn attachTakesInMemoryUrisAsSqlite3Does() -> Result<void, TestFailure> {
     freshPath("out/mt-attach-theirs.db");
     freshPath("out/mt-attach-ours.db");
-    return sameSessionWith("memory-attach", """
+    let result = sameSessionWith("memory-attach", """
         CREATE TABLE main_t(x)
         ATTACH 'file:mt-attach?mode=memory&cache=shared' AS m
         CREATE TABLE m.t(a, b)
@@ -224,4 +232,7 @@ fn attachTakesInMemoryUrisAsSqlite3Does() -> Result<void, TestFailure> {
         ATTACH 'file:mt-attach?mode=memory&cache=shared' AS m
         SELECT count(*) FROM m.sqlite_schema
         """, "", "");
+    // The session was dropped without close, which lets go without I/O: the sweep removes the file.
+    sweepSharedMemoryNow();
+    return result;
 }

@@ -1,0 +1,278 @@
+// An async connection (decision 0002): the blocking engine, called from async code. Each call runs on a worker
+// thread through `Async.blocking`, as async code must run a blocking call (N0295), and the task waits for it without
+// blocking the others. The engine is unchanged: a statement still runs on one thread from start to end.
+//
+// A task cancelled while its statement runs interrupts the statement (`InterruptHandle`), so `Async.timeout`
+// around a slow query returns soon after its deadline rather than after the statement; `Async.blocking`'s wait
+// itself is not cancelled (type-system §40.4), so the task returns once the worker has stopped.
+
+/// A connection for async code. Its methods are `Connection`'s, awaited.
+public struct AsyncConnection {
+    connection: Connection;
+
+    /// `Connection.open`, on a worker thread.
+    public async fn open(path: OsStringView) -> Result<AsyncConnection, SqliteError> =>
+        await AsyncConnection.openWaiting(path, 0);
+
+    /// `Connection.openWaiting`, on a worker thread.
+    public async fn openWaiting(path: OsStringView, busyTimeout: i64) -> Result<AsyncConnection, SqliteError> {
+        // A worker thread reads the name, so it goes as a copy.
+        let name = path.toOsString()?;
+        let opened = await Async.blocking(() => Connection.openWaiting(name.view(), busyTimeout));
+        return Ok(AsyncConnection { connection: opened? });
+    }
+
+    /// `Connection.openReadOnlyWaiting`, on a worker thread.
+    public async fn openReadOnly(path: OsStringView, busyTimeout: i64) -> Result<AsyncConnection, SqliteError> {
+        let name = path.toOsString()?;
+        let opened = await Async.blocking(() => Connection.openReadOnlyWaiting(name.view(), busyTimeout));
+        return Ok(AsyncConnection { connection: opened? });
+    }
+
+    /// An async connection over `connection`.
+    public fn of(connection: Connection) -> AsyncConnection => AsyncConnection { connection: connection };
+
+    /// The connection, for blocking code again.
+    public fn intoBlocking(this) -> Connection => this.connection;
+
+    /// The connection itself, for what needs no worker (`changes`, `lastInsertRowid`, `interruptHandle`).
+    public fn blocking(borrow mut this) -> borrow mut Connection {
+        return borrow mut this.connection;
+    }
+
+    /// Closes the connection on a worker thread, rolling back a transaction it left open.
+    public async fn close(this) -> Result<void, SqliteError> {
+        // `Async.blocking` lends what it captures, so the connection goes in through an optional the worker empties.
+        var slot: Connection? = this.connection;
+        return await Async.blocking(() => match (replace(mut slot, null)) {
+            Some(open) => open.close(),
+            null => Ok(),
+        });
+    }
+
+    public async fn execute(borrow mut this, sql: StringView, params: borrow Params) -> Result<i64, SqliteError> {
+        let handle = this.connection.interruptHandle();
+        let finished = Finished.create();
+        var result: Result<i64, SqliteError> = Err(SqliteError.Interrupted);
+        let c = borrow mut this.connection;
+        let _ = await Async.all(
+            async () => {
+                result = await Async.blocking(() => finished.after(c.execute(sql, params)));
+                return Ok();
+            },
+            async () => await finished.interruptOnCancel(borrow handle),
+        );
+        return result;
+    }
+
+    public async fn query(
+        borrow mut this,
+        sql: StringView,
+        params: borrow Params,
+    ) -> Result<QueryResult, SqliteError> {
+        let handle = this.connection.interruptHandle();
+        let finished = Finished.create();
+        var result: Result<QueryResult, SqliteError> = Err(SqliteError.Interrupted);
+        let c = borrow mut this.connection;
+        let _ = await Async.all(
+            async () => {
+                result = await Async.blocking(() => finished.after(c.query(sql, params)));
+                return Ok();
+            },
+            async () => await finished.interruptOnCancel(borrow handle),
+        );
+        return result;
+    }
+
+    public async fn scalar(
+        borrow mut this,
+        sql: StringView,
+        params: borrow Params,
+    ) -> Result<SqliteValue?, SqliteError> {
+        let handle = this.connection.interruptHandle();
+        let finished = Finished.create();
+        var result: Result<SqliteValue?, SqliteError> = Err(SqliteError.Interrupted);
+        let c = borrow mut this.connection;
+        let _ = await Async.all(
+            async () => {
+                result = await Async.blocking(() => finished.after(c.scalar(sql, params)));
+                return Ok();
+            },
+            async () => await finished.interruptOnCancel(borrow handle),
+        );
+        return result;
+    }
+
+    public async fn executeScript(borrow mut this, sql: StringView) -> Result<void, SqliteError> {
+        let handle = this.connection.interruptHandle();
+        let finished = Finished.create();
+        var result: Result<void, SqliteError> = Err(SqliteError.Interrupted);
+        let c = borrow mut this.connection;
+        let _ = await Async.all(
+            async () => {
+                result = await Async.blocking(() => finished.after(c.executeScript(sql)));
+                return Ok();
+            },
+            async () => await finished.interruptOnCancel(borrow handle),
+        );
+        return result;
+    }
+
+    public async fn begin(borrow mut this) -> Result<void, SqliteError> => await this.executeScript("BEGIN");
+
+    public async fn commit(borrow mut this) -> Result<void, SqliteError> => await this.executeScript("COMMIT");
+
+    public async fn rollback(borrow mut this) -> Result<void, SqliteError> => await this.executeScript("ROLLBACK");
+
+    /// `Connection.transaction`: `work` runs whole on one worker thread, so the transaction never waits on other
+    /// tasks and cannot be left open by this task's cancellation (an interrupt then rolls it back).
+    public async fn transaction<T: Send>(
+        borrow mut this,
+        work: fn(borrow mut Connection) -> Result<T, SqliteError>,
+    ) -> Result<T, SqliteError> {
+        let handle = this.connection.interruptHandle();
+        let finished = Finished.create();
+        var result: Result<T, SqliteError> = Err(SqliteError.Interrupted);
+        let c = borrow mut this.connection;
+        let _ = await Async.all(
+            async () => {
+                result = await Async.blocking(() => finished.after(c.transaction<T>(work)));
+                return Ok();
+            },
+            async () => await finished.interruptOnCancel(borrow handle),
+        );
+        return result;
+    }
+
+    public fn inTransaction(borrow this) -> bool => this.connection.inTransaction();
+
+    public fn changes(borrow this) -> i64 => this.connection.changes();
+
+    public fn lastInsertRowid(borrow this) -> i64 => this.connection.lastInsertRowid();
+
+    public fn interruptHandle(borrow this) -> InterruptHandle => this.connection.interruptHandle();
+}
+
+/// What a call and its watcher share: whether the worker is done, and the signal that says so.
+struct Finished {
+    done: AtomicBool;
+    signal: AsyncSignal;
+
+    fn create() -> Finished => Finished { done: AtomicBool.create(false), signal: AsyncSignal.create() };
+
+    /// On the worker: `result`, once the call is done, told to the watcher.
+    fn after<T>(borrow this, result: T) -> T {
+        this.done.store(true);
+        this.signal.raise();
+        return result;
+    }
+
+    /// The watcher: waits for the worker; if the task is cancelled first, interrupts the statement until the worker
+    /// is done (an interrupt raised just before a statement starts is cleared by it, so it is raised again).
+    async fn interruptOnCancel(borrow this, handle: borrow InterruptHandle) -> Result<void, AsyncError> {
+        if ((await this.signal.wait()).isOk()) {
+            return Ok();
+        }
+        while (!this.done.load()) {
+            handle.interrupt();
+            let _ = await Async.shield(50, async () => await Timer.sleep(1));
+        }
+        return Ok();
+    }
+}
+
+impl ConnectionPool {
+    /// `checkout` for async code: while every connection is out, the task waits for one to come back without
+    /// holding a thread (`recvAsync`), up to the busy timeout, then fails with `SqliteError.Busy`; a new connection
+    /// is opened on a worker thread.
+    public async fn checkoutAsync(borrow this) -> Result<AsyncPooledConnection, SqliteError> {
+        var found = this.idle.tryRecv();
+        if (found.isNull()) {
+            let count = this.opened.get().fetchAdd(1);
+            if (count < this.maxConnections) {
+                let name = this.path.clone()?;
+                let timeout = this.busyTimeout;
+                match (await Async.blocking(() => Connection.openWaiting(name.view(), timeout))) {
+                    Ok(c) => { found = c; }
+                    Err(e) => {
+                        let _ = this.opened.get().fetchSub(1);
+                        return Err(e);
+                    }
+                }
+            } else {
+                let _ = this.opened.get().fetchSub(1);
+                let wait = checkedTruncate<u64>(this.busyTimeout) ?? 0;
+                let idle = this.idle.clone();
+                let got = await Async.timeout(wait, AsyncError.TimedOut, async move () => await idle.recvAsync());
+                if (got is Ok(Some(c))) {
+                    found = c;
+                }
+            }
+        }
+        var connection = found ?? {
+            return Err(SqliteError.Busy(ownedMessage("every connection of the pool is in use")));
+        };
+        // A connection given back from async code inside a transaction comes back with it open (its drop may not
+        // do I/O): it is rolled back here, on a worker.
+        if (connection.inTransaction()) {
+            let c = borrow mut connection;
+            if (await Async.blocking(() => c.rollback()) is Err(e)) {
+                let _ = this.opened.get().fetchSub(1);
+                return Err(e);
+            }
+        }
+        connection.setBusyTimeout(this.busyTimeout);
+        return Ok(
+            AsyncPooledConnection {
+                connection: AsyncConnection.of(connection),
+                home: this.idle.clone(),
+                opened: this.opened.clone(),
+            },
+        );
+    }
+}
+
+/// A connection checked out of a pool by `checkoutAsync`. `release` gives it back, rolled back first on a worker
+/// if it was left inside a transaction; dropping it gives it back as it is, and the next checkout rolls it back.
+public struct AsyncPooledConnection {
+    connection: AsyncConnection?;
+    home: Channel<Connection>;
+    opened: Arc<AtomicUSize>;
+
+    drop {
+        if (replace(mut this.connection, null) is Some(c)) {
+            if (this.home.trySend(c.intoBlocking()) is Err(_)) {
+                let _ = this.opened.get().fetchSub(1);
+            }
+        }
+    }
+
+    /// The connection, to run statements on.
+    public fn get(borrow mut this) -> borrow mut AsyncConnection {
+        match (borrow mut this.connection) {
+            Some(c) => { return c; }
+            null => { panic("a pooled connection without its connection"); }
+        }
+    }
+
+    /// Gives the connection back to the pool, rolled back first if it is inside a transaction. A connection that
+    /// cannot roll back is closed rather than handed on.
+    public async fn release(this) -> Result<void, SqliteError> {
+        var me = this;
+        let Some(c) = replace(mut me.connection, null) else {
+            return Ok();
+        };
+        var connection = c;
+        if (connection.inTransaction()) {
+            if (await connection.rollback() is Err(e)) {
+                let _ = me.opened.get().fetchSub(1);
+                let _ = await connection.close();
+                return Err(e);
+            }
+        }
+        if (me.home.trySend(connection.intoBlocking()) is Err(_)) {
+            let _ = me.opened.get().fetchSub(1);
+        }
+        return Ok();
+    }
+}
