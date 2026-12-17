@@ -179,15 +179,16 @@ public struct Connection {
 
     /// Opens the database file at `path`, making an empty database if there is none. `:memory:` and the empty
     /// name give a private database, as in SQLite: here a file of its own, removed when the connection closes.
+    /// SQLite's in-memory URIs are taken too (decision 0001): `file:NAME?mode=memory&cache=shared` and
+    /// `file::memory:?cache=shared` are a database every connection of the process that opens the same name
+    /// shares, until the last closes; `file::memory:` and `file:NAME?mode=memory` are private. Other `file:` URIs
+    /// are refused.
     public fn open(path: OsStringView) -> Result<Connection, SqliteError> => Connection.openWaiting(path, 0);
 
     /// `open`, with the connection's busy timeout set to `busyTimeout` milliseconds from the start. Opening reads the
     /// file under a lock, so `open`, whose timeout is 0, fails with `SqliteError.Busy` while another connection
     /// commits; this waits for that lock too.
     public fn openWaiting(path: OsStringView, busyTimeout: i64) -> Result<Connection, SqliteError> {
-        if (path.toByteStringView().startsWith("file:")) {
-            return Err(unsupported("URI file names are not supported; give a file's path"));
-        }
         return Ok(
             Connection {
                 session: Session.openWaiting(path, busyTimeout.max(0))?,
@@ -206,9 +207,6 @@ public struct Connection {
     /// `openReadOnly`, with the connection's busy timeout set to `busyTimeout` milliseconds from the start, which
     /// opening waits for too (see `openWaiting`).
     public fn openReadOnlyWaiting(path: OsStringView, busyTimeout: i64) -> Result<Connection, SqliteError> {
-        if (path.toByteStringView().startsWith("file:")) {
-            return Err(unsupported("URI file names are not supported; give a file's path"));
-        }
         return Ok(
             Connection {
                 session: Session.openWith(path, busyTimeout.max(0), true)?,

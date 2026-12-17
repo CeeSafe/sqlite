@@ -17,7 +17,7 @@
 // it through an `Arc<ConnectionPool>` and call `checkout` on it at once; each `PooledConnection` is owned by one
 // thread at a time, and may move to another (it is `Send`).
 
-/// A pool of up to `maxConnections` connections to one file.
+/// A pool of up to `maxConnections` connections to one file, or to one shared in-memory database.
 public struct ConnectionPool {
     path: OsString;
     idle: Channel<Connection>;
@@ -30,9 +30,19 @@ public struct ConnectionPool {
     /// A pool for the database file at `path`, making an empty database if there is none. One connection is
     /// opened at once, so a file that cannot be opened is an error here; the rest are opened as they are needed.
     public fn open(path: OsStringView, maxConnections: usize) -> Result<ConnectionPool, SqliteError> {
-        // Each connection to `:memory:` is a database of its own: a pool of them would share nothing.
-        if (path.isEmpty() || path.toByteStringView() == ":memory:") {
-            return Err(unsupported("a pool of private (in-memory) databases shares nothing; give a file's path"));
+        // Each connection to `:memory:` is a database of its own: a pool of them would share nothing. A shared
+        // in-memory database (`file:NAME?mode=memory&cache=shared`) is shared by the pool's connections, and lives
+        // while the pool does, since the pool keeps its connections.
+        var private = path.isEmpty() || path.toByteStringView() == ":memory:";
+        if (memoryName(path.toByteStringView())? is Some(m)) {
+            private = m.shared.isNull();
+        }
+        if (private) {
+            return Err(
+                unsupported(
+                    "a pool of private (in-memory) databases shares nothing; give a file's path or a shared in-memory database (file:NAME?mode=memory&cache=shared)",
+                ),
+            );
         }
         let max = maxConnections.max(1);
         let first = Connection.openWaiting(path, 5000)?;

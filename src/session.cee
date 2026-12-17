@@ -36,6 +36,9 @@ public struct Session {
     databaseNames: Vector<ByteString>;
     databasePaths: Vector<OsString>;
     databaseShownPaths: Vector<OsString>;
+    /// Each database's hold on the shared in-memory database it is (decision 0001), null for the others. The hold
+    /// is let go after the database's pager closes, and the last one removes the file.
+    databaseLeases: Vector<SharedMemoryLease?>;
     /// The TEMP database's place in the list, once a TEMP object made it.
     tempIndex: usize?;
     /// While a view or trigger stored outside TEMP compiles: its database, the only one its names may find.
@@ -78,13 +81,26 @@ public struct Session {
 
     /// `openWaiting`, for reading only when `readOnly` (SQLITE_OPEN_READONLY).
     fn openWith(name: OsStringView, busyTimeout: i64, readOnly: bool) -> Result<Session, SqliteError> {
-        // `:memory:` and the empty name: a private database, a file of its own removed when the session closes.
-        let isPrivate = name.isEmpty() || name.toByteStringView() == ":memory:";
+        // `:memory:`, the empty name and `file::memory:`: a private database, a file of its own removed when the
+        // session closes. `file:NAME?mode=memory&cache=shared`: the process's shared database NAME (memory.cee).
+        let memory = memoryName(name.toByteStringView())?;
+        var isPrivate = name.isEmpty() || name.toByteStringView() == ":memory:";
+        var lease: SharedMemoryLease? = null;
         var privatePath = OsString.create();
+        if (borrow memory is Some(m)) {
+            if (borrow m.shared is Some(shared)) {
+                let (sharedPath, held) = holdSharedMemory(shared.view(), readOnly)?;
+                privatePath = sharedPath;
+                lease = held;
+            } else {
+                isPrivate = true;
+            }
+        }
         if (isPrivate) {
             privatePath = OsString.fromString(privateDatabasePath("sqlite-memory-")?);
         }
-        let path = if (isPrivate) privatePath.view() else name;
+        let inMemory = isPrivate || lease.isSome();
+        let path = if (inMemory) privatePath.view() else name;
         // The pager comes back in a read transaction, which ends once the schema is read.
         var pager = WritablePager.openWith(path, busyTimeout, readOnly && !isPrivate)?;
         let entries = readSchemaEntries(mut pager)?;
@@ -97,7 +113,9 @@ public struct Session {
         var paths = Vector<OsString>.create();
         paths.push(path.toOsString()?)?;
         var shownPaths = Vector<OsString>.create();
-        shownPaths.push(if (isPrivate) OsString.create() else path.toOsString()?)?;
+        shownPaths.push(if (inMemory) OsString.create() else path.toOsString()?)?;
+        var leases = Vector<SharedMemoryLease?>.create();
+        leases.push(lease)?;
         return Ok(Session {
             pager: pager,
             catalog: catalog,
@@ -107,6 +125,7 @@ public struct Session {
             databaseNames: names,
             databasePaths: paths,
             databaseShownPaths: shownPaths,
+            databaseLeases: leases,
             tempIndex: null,
             pinnedDatabase: null,
             changes: 0,
@@ -134,7 +153,7 @@ public struct Session {
     public fn close(this) -> Result<void, SqliteError> {
         var me = this;
         me.closeOthers()?;
-        let isPrivate = me.databaseShownPaths[0].isEmpty();
+        let isPrivate = me.databaseShownPaths[0].isEmpty() && me.databaseLeases[0].isNull();
         let path = me.databasePaths[0].clone()?;
         me.pager.close()?;
         if (isPrivate) {
@@ -148,7 +167,7 @@ public struct Session {
         this.inTransaction = false;
         this.closeOthers()?;
         this.pager.closeLog()?;
-        if (this.databaseShownPaths[0].isEmpty()) {
+        if (this.databaseShownPaths[0].isEmpty() && this.databaseLeases[0].isNull()) {
             removeDatabaseFiles(this.databasePaths[0].view())?;
         }
         return Ok();
@@ -812,7 +831,7 @@ impl Session {
         }
         let path = privateDatabasePath("sqlite-temp-")?;
         let state = openDatabaseState(path.view(), this.busyTimeout)?;
-        this.attachState("temp", path.view(), state)?;
+        this.attachState("temp", path.view(), state, null)?;
         this.databaseShownPaths.push(OsString.create())?;
         let index = this.databaseNames.length - 1;
         this.tempIndex = index;
@@ -825,6 +844,7 @@ impl Session {
         name: ByteStringView,
         path: OsStringView,
         state: DatabaseState,
+        lease: SharedMemoryLease?,
     ) -> Result<void, SqliteError> {
         var added = state;
         for (level in 0..this.pager.savepointDepth()) {
@@ -833,6 +853,7 @@ impl Session {
         this.stash.push(added)?;
         this.databaseNames.push(ownedText(name)?)?;
         this.databasePaths.push(path.toOsString()?)?;
+        this.databaseLeases.push(lease)?;
         return Ok();
     }
 
@@ -1059,10 +1080,29 @@ impl Session {
         var frame = newFrame(mut compiler, params, this)?;
         let value = evaluate(borrow compiled, mut frame, this)?;
         let file = if (value.isNull()) OsString.create() else fileNameOf(valueText(borrow value)?)?;
-        // An empty name (and :memory:) is a private database: a temporary file here, shown without a name.
+        // An empty name (and :memory:, file::memory:) is a private database: a temporary file here, shown without a
+        // name; a shared in-memory one is the process's (memory.cee).
         var path = file.clone()?;
         var shown = file.clone()?;
-        if (file.isEmpty() || file.view().toByteStringView() == ":memory:") {
+        var lease: SharedMemoryLease? = null;
+        var isPrivate = file.isEmpty() || file.view().toByteStringView() == ":memory:";
+        if (memoryName(file.view().toByteStringView())? is Some(m)) {
+            if (borrow m.shared is Some(shared)) {
+                // As SQLite's shared cache, one connection has a shared database once.
+                for (k in 0..this.databaseLeases.length) {
+                    if (borrow this.databaseLeases[k] is Some(held) && held.name.view() == shared.view()) {
+                        return Err(sqlError("database is already attached"));
+                    }
+                }
+                let (sharedPath, held) = holdSharedMemory(shared.view(), false)?;
+                path = sharedPath;
+                shown = OsString.create();
+                lease = held;
+            } else {
+                isPrivate = true;
+            }
+        }
+        if (isPrivate) {
             path = OsString.fromString(privateDatabasePath("sqlite-attached-")?);
             shown = OsString.create();
         }
@@ -1071,7 +1111,7 @@ impl Session {
         if (state.pager.pageCount != 0 && state.pager.textEncoding != this.textEncoding()) {
             return Err(sqlError("attached databases must use the same text encoding as main database"));
         }
-        this.attachState(name, path.view(), state)?;
+        this.attachState(name, path.view(), state, lease)?;
         let at = this.databasePaths.length - 1;
         this.databaseShownPaths.push(shown)?;
         let _ = at;
@@ -1102,6 +1142,8 @@ impl Session {
         let _ = this.databaseNames.remove(i);
         let removedPath = this.databasePaths.remove(i);
         let shown = this.databaseShownPaths.remove(i);
+        // Let go once the pager is closed, at the end of this function.
+        let lease = this.databaseLeases.remove(i);
         if (this.tempIndex is Some(t)) {
             if (t > i) {
                 this.tempIndex = t - 1;
@@ -1113,7 +1155,7 @@ impl Session {
         let pager = state.pager;
         pager.close()?;
         // A private database goes with its file.
-        if (shown.isEmpty()) {
+        if (shown.isEmpty() && lease.isNull()) {
             let _ = File.remove(removedPath.view());
         }
         return Ok();
@@ -1127,12 +1169,13 @@ impl Session {
             let state = this.stash.remove(i);
             let path = this.databasePaths.remove(i);
             let shown = this.databaseShownPaths.remove(i);
+            let lease = this.databaseLeases.remove(i);
             let _ = this.databaseNames.remove(i);
             if (state is Some(s)) {
                 let pager = s.pager;
                 pager.close()?;
             }
-            if (shown.isEmpty()) {
+            if (shown.isEmpty() && lease.isNull()) {
                 let _ = File.remove(path.view());
                 let _ = File.remove(withSuffix(path.view(), "-journal")?.view());
             }
@@ -1172,6 +1215,7 @@ fn removeDatabaseFiles(path: OsStringView) -> Result<void, SqliteError> {
     let _ = File.remove(path);
     let _ = File.remove(withSuffix(path, "-journal")?.view());
     let _ = File.remove(withSuffix(path, "-wal")?.view());
+    let _ = File.remove(withSuffix(path, "-shm")?.view());
     return Ok();
 }
 

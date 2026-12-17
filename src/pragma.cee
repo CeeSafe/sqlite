@@ -505,7 +505,10 @@ fn executePragma(stmt: borrow PragmaStmt, db: borrow mut Session) -> Result<Quer
                     "delete" | "truncate" | "persist" | "memory" | "off" => true,
                     _ => false,
                 };
-                if (wanted.view() == "wal" && !db.pager.inWalMode()) {
+                // A shared in-memory database stays out of WAL mode, as SQLite's memory databases do (decision
+                // 0001): its -wal and -shm would be files every connection removes.
+                let shared = db.active < db.databaseLeases.length && db.databaseLeases[db.active].isSome();
+                if (wanted.view() == "wal" && !db.pager.inWalMode() && !shared) {
                     if (db.inTransaction) {
                         return Err(sqlError("cannot change into wal mode from within a transaction"));
                     }

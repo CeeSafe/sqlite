@@ -1,0 +1,215 @@
+// In-memory databases named by SQLite's URIs, shared by the connections of a process (decision 0001). SQLite's
+// answers for what one process alone can show (sharing, lifetime, the errors of sqlite3ParseUri) were taken from
+// SQLite 3.53.1 through Python's sqlite3 module (`uri=True`); ATTACH is compared with the sqlite3 shell. Each test
+// uses names of its own, since tests may run at once in one process.
+
+fn memoryCount(connection: borrow mut Connection, sql: StringView) -> i64? {
+    let none = Params.create();
+    return match (connection.scalar(sql, borrow none)) {
+        Ok(Some(SqliteValue.Integer(n))) => n,
+        _ => null,
+    };
+}
+
+fn errorText<T>(result: Result<T, SqliteError>) -> String {
+    return match (result) {
+        Ok(_) => String.from("ok")!,
+        Err(e) => e.messageText()!,
+    };
+}
+
+@test
+fn sharedMemoryDatabasesAreSharedByName() -> Result<void, TestFailure> {
+    let none = Params.create();
+    var a = Connection.open("file:mt-share?mode=memory&cache=shared")!;
+    a.executeScript("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")!;
+    // Another connection of the name sees the table and its rows; the parameters may come in any order, and the
+    // name is percent-decoded (`%73` is `s`), as sqlite3ParseUri decodes it.
+    var b = Connection.open("file:mt-%73hare?cache=shared&mode=memory&other=ignored#fragment")!;
+    Check.isTrue(memoryCount(mut b, "SELECT count(*) FROM t")== Some(2i64), "the second connection sees the rows")?;
+    b.executeScript("INSERT INTO t VALUES (3)")!;
+    Check.isTrue(memoryCount(mut a, "SELECT count(*) FROM t")== Some(3i64), "and the first the second's")?;
+    // The name is case-sensitive, and every other form is a database of its own.
+    for (name in [
+        "file:MT-share?mode=memory&cache=shared", "file:mt-share?mode=memory", "file:mt-share?mode=memory&cache=private",
+        "file::memory:", ":memory:", "", "file://localhost/mt-share?mode=memory&cache=shared",
+    ]) {
+        var other = Connection.open(name)!;
+        Check.isTrue(other.query("SELECT * FROM t", borrow none).isErr(), name)?;
+        other.close()!;
+    }
+    // `file::memory:?cache=shared` is one shared database too, named `:memory:`.
+    var c = Connection.open("file::memory:?cache=shared")!;
+    c.executeScript("CREATE TABLE u(y)")!;
+    var d = Connection.open("file::memory:?cache=shared")!;
+    Check.isTrue(memoryCount(mut d, "SELECT count(*) FROM u")== Some(0i64), "file::memory:?cache=shared is shared")?;
+    // database_list shows no file, as for :memory:; the journal mode cannot become WAL.
+    let listed = a.query("SELECT seq, name, file FROM pragma_database_list", borrow none)!;
+    Check.equalText("0|main|\n", listText(borrow listed).view())?;
+    let mode = a.query("PRAGMA journal_mode = WAL", borrow none)!;
+    Check.equalText("delete\n", listText(borrow mode).view())?;
+    c.close()!;
+    d.close()!;
+    a.close()!;
+    b.close()!;
+    return Ok();
+}
+
+@test
+fn aSharedMemoryDatabaseLastsWhileAConnectionHasIt() -> Result<void, TestFailure> {
+    let name = "file:mt-life?mode=memory&cache=shared";
+    var a = Connection.open(name)!;
+    a.executeScript("CREATE TABLE t(x)")!;
+    let (users, path) = sharedMemoryUsers("mt-life")!!;
+    Check.isTrue(users == 1, "one user")?;
+    Check.isTrue(File.kind(path.view())!.isSome(), "its file exists")?;
+    {
+        // A connection dropped without close lets go too.
+        var b = Connection.open(name)!;
+        Check.isTrue(memoryCount(mut b, "SELECT count(*) FROM t")== Some(0i64), "b sees t")?;
+        let (more, _) = sharedMemoryUsers("mt-life")!!;
+        Check.isTrue(more == 2, "two users")?;
+    }
+    let (after, _) = sharedMemoryUsers("mt-life")!!;
+    Check.isTrue(after == 1, "a dropped connection lets go")?;
+    a.close()!;
+    Check.isTrue(sharedMemoryUsers("mt-life")!.isNull(), "the last close ends it")?;
+    Check.isTrue(File.kind(path.view())!.isNull(), "and removes its file")?;
+    // As in SQLite, the name then opens an empty database.
+    var again = Connection.open(name)!;
+    let none = Params.create();
+    Check.isTrue(again.query("SELECT * FROM t", borrow none).isErr(), "a new, empty database")?;
+    again.close()!;
+    // ATTACH holds it too, and DETACH lets go.
+    var host = Connection.open(":memory:")!;
+    host.executeScript("ATTACH 'file:mt-life2?mode=memory&cache=shared' AS m; CREATE TABLE m.t(x)")!;
+    var direct = Connection.open("file:mt-life2?mode=memory&cache=shared")!;
+    Check.isTrue(memoryCount(mut direct, "SELECT count(*) FROM t")== Some(0i64), "the attached database is shared")?;
+    direct.close()!;
+    host.executeScript("DETACH m")!;
+    Check.isTrue(sharedMemoryUsers("mt-life2")!.isNull(), "DETACH lets go")?;
+    host.close()!;
+    return Ok();
+}
+
+@test
+fn sharedMemoryUrisAreParsedAsSqliteParsesThem() -> Result<void, TestFailure> {
+    // sqlite3_open_v2's messages for these, with SQLITE_OPEN_URI.
+    Check.equalText("no such vfs: nosuch", errorText(Connection.open("file:mt-x?mode=memory&vfs=nosuch")).view())?;
+    Check.equalText("no such access mode: bogus", errorText(Connection.open("file:mt-x?mode=bogus")).view())?;
+    Check.equalText(
+        "no such cache mode: bogus",
+        errorText(Connection.open("file:mt-x?cache=bogus&mode=memory")).view(),
+    )?;
+    Check.equalText("invalid uri authority: host", errorText(Connection.open("file://host/mt-x?mode=memory")).view())?;
+    // File URIs other than in-memory databases are not taken (decision 0001, question 1).
+    Check.isTrue(Connection.open("file:out/mt-file.db") is Err(SqliteError.Unsupported(_)), "a file URI")?;
+    Check.isTrue(Connection.open("file:out/mt-file.db?mode=rwc&cache=shared") is Err(SqliteError.Unsupported(_)), "rwc")?;
+    // Opening a shared name for reading needs a connection that has it, as SQLITE_OPEN_READONLY does.
+    Check.equalText(
+        "unable to open database file",
+        errorText(Connection.openReadOnly("file:mt-ro?mode=memory&cache=shared")).view(),
+    )?;
+    var writer = Connection.open("file:mt-ro?mode=memory&cache=shared")!;
+    writer.executeScript("CREATE TABLE t(x); INSERT INTO t VALUES (1)")!;
+    var reader = Connection.openReadOnly("file:mt-ro?mode=memory&cache=shared")!;
+    Check.isTrue(memoryCount(mut reader, "SELECT count(*) FROM t")== Some(1i64), "a reader of a shared name")?;
+    let none = Params.create();
+    Check.isTrue(reader.execute("INSERT INTO t VALUES (2)", borrow none) is Err(SqliteError.ReadOnly(_)), "read only")?;
+    reader.close()!;
+    writer.close()!;
+    return Ok();
+}
+
+@test
+fn sharedMemoryConnectionsAreKeptApartByFileLocks() -> Result<void, TestFailure> {
+    // SQLite's shared cache locks tables: there the reader below fails with "database table is locked: t" and the
+    // second writer with "database table is locked". Here the connections are kept apart as connections to one
+    // file are (decision 0001 §2.3): the reader sees the last commit, the second writer waits for its busy timeout
+    // and is refused with "database is locked".
+    let none = Params.create();
+    var a = Connection.open("file:mt-locks?mode=memory&cache=shared")!;
+    a.executeScript("CREATE TABLE t(x); INSERT INTO t VALUES (1)")!;
+    var b = Connection.open("file:mt-locks?mode=memory&cache=shared")!;
+    a.begin()!;
+    a.executeScript("INSERT INTO t VALUES (2)")!;
+    Check.isTrue(memoryCount(mut b, "SELECT count(*) FROM t")== Some(1i64), "the reader sees the last commit")?;
+    let blocked = b.execute("INSERT INTO t VALUES (3)", borrow none);
+    Check.isTrue(blocked is Err(SqliteError.Busy(_)), "a second writer is refused")?;
+    a.commit()!;
+    Check.isTrue(memoryCount(mut b, "SELECT count(*) FROM t")== Some(2i64), "the commit is seen")?;
+    b.executeScript("INSERT INTO t VALUES (3)")!;
+    Check.isTrue(memoryCount(mut a, "SELECT count(*) FROM t")== Some(3i64), "and the other way")?;
+    a.close()!;
+    b.close()!;
+    return Ok();
+}
+
+@test
+fn aPoolSharesASharedMemoryDatabase() -> Result<void, TestFailure> {
+    // Private forms are refused: their connections would share nothing.
+    for (name in [":memory:", "", "file::memory:", "file:mt-pool?mode=memory"]) {
+        Check.isTrue(ConnectionPool.open(name, 2) is Err(SqliteError.Unsupported(_)), name)?;
+    }
+    let pool = Arc<ConnectionPool>.create(ConnectionPool.open("file:mt-pool?mode=memory&cache=shared", 3)!)!;
+    {
+        var c = pool.get().checkout()!;
+        c.get().executeScript("CREATE TABLE t(worker, n)")!;
+    }
+    var threads = Vector<Thread<bool>>.create();
+    for (w in 0..4i64) {
+        let mine = pool.clone();
+        threads.push(Thread.spawn(move () => {
+            for (k in 0..25i64) {
+                var c = match (mine.get().checkout()) {
+                    Ok(c) => c,
+                    Err(_) => { return false; }
+                };
+                var params = Params.create();
+                if (params.add(SqliteValue.Integer(w)).isErr() || params.add(SqliteValue.Integer(k)).isErr()) {
+                    return false;
+                }
+                if (c.get().execute("INSERT INTO t VALUES (?1, ?2)", borrow params).isErr()) {
+                    return false;
+                }
+            }
+            return true;
+        })!)!;
+    }
+    for (i in 0..threads.length) {
+        Check.isTrue(threads.pop()!.join(), "a thread's inserts")?;
+    }
+    // The pool keeps its connections, so the database lives while it does.
+    var outside = Connection.open("file:mt-pool?mode=memory&cache=shared")!;
+    Check.isTrue(memoryCount(mut outside, "SELECT count(*) FROM t")== Some(100i64), "every insert, seen from outside")?;
+    outside.close()!;
+    return Ok();
+}
+
+@test
+fn attachTakesInMemoryUrisAsSqlite3Does() -> Result<void, TestFailure> {
+    freshPath("out/mt-attach-theirs.db");
+    freshPath("out/mt-attach-ours.db");
+    return sameSessionWith("memory-attach", """
+        CREATE TABLE main_t(x)
+        ATTACH 'file:mt-attach?mode=memory&cache=shared' AS m
+        CREATE TABLE m.t(a, b)
+        INSERT INTO m.t VALUES (1, 'one'), (2, 'two')
+        SELECT * FROM m.t ORDER BY a
+        ATTACH 'file::memory:' AS p
+        CREATE TABLE p.u(z)
+        INSERT INTO p.u SELECT a FROM m.t
+        SELECT sum(z) FROM p.u
+        SELECT seq, name FROM pragma_database_list WHERE file = '' ORDER BY seq
+        ATTACH 'file:mt-attach?mode=memory&cache=shared' AS m2
+        ATTACH 'file:mt-y?mode=memory&vfs=nosuch' AS q
+        ATTACH 'file:mt-y?mode=bogus' AS q
+        ATTACH 'file:mt-y?cache=bogus&mode=memory' AS q
+        ATTACH 'file://host/mt-y?mode=memory' AS q
+        DETACH m
+        DETACH p
+        SELECT seq, name FROM pragma_database_list WHERE file = '' ORDER BY seq
+        ATTACH 'file:mt-attach?mode=memory&cache=shared' AS m
+        SELECT count(*) FROM m.sqlite_schema
+        """, "", "");
+}

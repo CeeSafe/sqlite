@@ -40,7 +40,7 @@ pure-managed C# engine `CosmoNova.Engine.Sqlite` from CosmoStack.
 | TEMP tables, ATTACH | (refused by the C#) | `session.cee` (databases), `select.cee` (names) | done: TEMP tables, views, indexes and triggers (on any database's tables), ATTACH and DETACH, schema-qualified names, SQLite's search order, `database_list` |
 | WAL | `Storage/Wal*`, `Shm*` | `wal.cee`, `walindex.cee`, `pagerw.cee`, `pragma.cee` | done: logs read (either checksum byte order) and written with SQLite's salts and checksums, damaged tails ignored as SQLite ignores them, `journal_mode` WAL and DELETE, `wal_checkpoint` (all four modes, waiting for readers as SQLite's do), `wal_autocheckpoint`; the `-shm` wal-index shared with other connections and sqlite3 as wal.c and os_unix.c share it (header copies, hash tables, read marks, checkpoint information, the `-shm` locks and DMS, recovery), so readers run beside a writer; the last connection to close checkpoints the log and removes it and the `-shm`; a `-shm` that cannot be written mapped read-only or replaced by an index in memory (readonly_shm); on POSIX hosts and Windows, with each one's locks (see Limits) |
 | Connection, command, transaction | `SqliteConnection`, `SqliteCommand`, `SqliteTransaction`, `EngineGlue` | `api.cee`, `params.cee` | done: `Connection` with `execute`, `query`, `scalar`, `executeScript`, `begin`/`commit`/`rollback` and `transaction(work)`; `Connection.openReadOnly` (SQLITE_OPEN_READONLY), and files that can only be read opened for reading; `Params` bound by SQLite's rules; results materialised (see below) |
-| Connection pool | `SqliteConnectionPool`, `SharedStore` | `pool.cee` | done: shareable across threads (`Arc<ConnectionPool>`), connections kept apart by the file locks, rolled back on return, a full pool waited for up to the busy timeout; no `:memory:` |
+| Connection pool | `SqliteConnectionPool`, `SharedStore` | `pool.cee` | done: shareable across threads (`Arc<ConnectionPool>`), connections kept apart by the file locks, rolled back on return, a full pool waited for up to the busy timeout; no `:memory:`, but a shared in-memory database (`file:NAME?mode=memory&cache=shared`) |
 | Scripts | `SqliteScript` | `script.cee` | done: `splitScript`/`splitStatements` end statements where sqlite3_complete does |
 | PostgreSQL wire front end, daemon, CLI | `CosmoNova.Engine.Sqlite.PgWire`, `CosmoSqliteD`, `.Cli` | `pgwire/`, `daemon/`, `cli/` (packages of their own) | done: a sqlite3-like shell (prompts at a terminal, list, csv, line and column modes, `.headers`, `.tables`, `.schema`, `.read`, `.bail`, sqlite3's error messages and exit status), and a PostgreSQL protocol 3.0 server (simple and extended query, binary formats, portal suspension, cleartext password or trust) with a pool per database; see "Front ends" |
 
@@ -531,8 +531,25 @@ The port fixes what was wrong in the source instead of copying it. Each item has
   at once while another connection commits; `openWaiting(path, ms)` and `openReadOnlyWaiting(path, ms)` open with the
   busy timeout already set, and wait (`locksOpeningWaitsForItsBusyTimeout`).
 - **`:memory:` is a database of the connection's own**, as in SQLite, not a file of that name: here a private file
-  removed when the connection closes (the C# shared one in-memory database among every `:memory:` connection);
-  `file:` URIs are refused.
+  removed when the connection closes (the C# shared one in-memory database among every `:memory:` connection).
+  SQLite's in-memory URIs are taken (decision 0001); other `file:` URIs are refused.
+- **Shared in-memory databases** (`docs/decisions/0001-shared-in-memory-databases.md`, `tests/memory_tests.cee`):
+  `file:NAME?mode=memory&cache=shared` and `file::memory:?cache=shared` open the process's database NAME (`:memory:`
+  for the second), shared by every connection, pool and ATTACH that names it, until the last lets go; then the name
+  opens an empty database, as in SQLite. `file::memory:`, and `mode=memory` without `cache=shared` (or with
+  `cache=private`), are private, as `:memory:` is. URIs are parsed as sqlite3ParseUri parses them: `%HH` escapes,
+  parameters in any order, unknown ones ignored, a fragment dropped, an authority empty or `localhost`, and its
+  errors ("no such vfs: X", "no such access mode: X", "no such cache mode: X", "invalid uri authority: X"). A shared
+  database attached twice to one connection is "database is already attached", and `openReadOnly` of a name no
+  connection has is "unable to open database file", as in SQLite. Differences from SQLite, as decided:
+  - it is a private file in the temporary directory, as `:memory:` is here, removed by the last connection to let
+    go (a dropped connection lets go too); a process that is killed leaves it;
+  - its connections are kept apart by the file's locks, not by SQLite's shared-cache table locks: where SQLite
+    fails at once with "database table is locked" (a reader of a table another connection's open transaction wrote,
+    a second writer), here the reader sees the last commit and the second writer waits for its busy timeout, then
+    gets "database is locked" (`sharedMemoryConnectionsAreKeptApartByFileLocks`); `PRAGMA read_uncommitted` has no
+    effect;
+  - `PRAGMA journal_mode` answers `delete` (SQLite: `memory`), and it cannot become WAL, as in SQLite.
 - **Index cells take at least 4 bytes**, as SQLite counts them: a WITHOUT ROWID table of small keys made 3-byte
   cells, which sqlite3 calls out of range (`tinyIndexCellsTakeFourBytes`).
 - **INSTEAD OF triggers** make views writable as in SQLite (`insteadOfTriggersOnViews`): the rows are the view's
@@ -673,8 +690,9 @@ Choices where the C# concept does not fit CeeSafe:
   bounds how many there are. Settings a borrower changes with PRAGMA (foreign_keys, busy_timeout) stay with the
   connection for the next borrower, as in other pools.
 - **Configuration.** There is no connection string; a path is given. `:memory:` and the empty name give a
-  private database of the connection's own (a file removed when it closes); a pool refuses them, and `file:` URIs
-  are refused.
+  private database of the connection's own (a file removed when it closes), and a pool refuses them.
+  `file:NAME?mode=memory&cache=shared` is an in-memory database the connections of the process share (decision
+  0001): a pool of it keeps it alive while the pool lives. Other `file:` URIs are refused.
 
 ## Front ends
 
@@ -844,8 +862,8 @@ Collations other than BINARY, NOCASE and RTRIM are refused.
 - **Read-only databases.** An empty file that can only be read is refused with "attempt to write a readonly
   database", where SQLite reads it as an empty database. Leaving WAL mode on a database that can only be read is
   refused with the same message, where sqlite3 answers "disk I/O error" (the write lock it tries on a file open for
-  reading fails with EBADF) or, while another connection holds the file, "database is locked". `file:` URIs, and
-  with them `?mode=ro` and `?readonly_shm=1`, are not taken: `Connection.openReadOnly` is SQLITE_OPEN_READONLY, and
+  reading fails with EBADF) or, while another connection holds the file, "database is locked". `file:` URIs for files
+  (decision 0001 takes only the in-memory ones), and with them `?mode=ro` and `?readonly_shm=1`, are not taken: `Connection.openReadOnly` is SQLITE_OPEN_READONLY, and
   a `-shm` is read-only when this process may not write it.
 - **Journal modes.** WAL and DELETE only: TRUNCATE, PERSIST, MEMORY and OFF are taken as DELETE, and
   `PRAGMA journal_mode` then answers `delete`. Leaving WAL mode writes the header's format numbers 1 and 1 and
