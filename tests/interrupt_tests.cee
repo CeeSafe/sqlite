@@ -1,0 +1,86 @@
+// Interrupting a running statement from another thread (decision 0002 §2.3), as sqlite3_interrupt does. SQLite's
+// answers, from SQLite 3.53.1 through Python's sqlite3 module (`Connection.interrupt()` from a thread): an
+// interrupted SELECT inside a transaction fails with "interrupted" and leaves the transaction open with its rows; an
+// interrupted INSERT ends the whole transaction, rolled back; an interrupt raised while nothing runs stops nothing.
+
+const LONG_COUNT: StringView =
+    "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 100000000) SELECT count(*) FROM r";
+const LONG_INSERT: StringView =
+    "INSERT INTO t WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 100000000) SELECT i FROM r";
+const LONG_SCAN: StringView = "SELECT count(*) FROM big a, big b, big c WHERE a.x + b.x + c.x = -1";
+
+/// Runs `sql` on `connection` while another thread interrupts it every 10 ms until it returns; its result.
+fn interrupted(connection: borrow mut Connection, sql: StringView) -> Result<QueryResult, SqliteError> {
+    let handle = Arc<InterruptHandle>.create(connection.interruptHandle())!;
+    let done = Arc<AtomicBool>.create(AtomicBool.create(false))!;
+    let theirs = handle.clone();
+    let stop = done.clone();
+    let thread = Thread.spawn(move () => {
+        while (!stop.get().load()) {
+            Thread.sleep(10);
+            theirs.get().interrupt();
+        }
+        return true;
+    })!;
+    let none = Params.create();
+    let result = connection.query(sql, borrow none);
+    done.get().store(true);
+    let _ = thread.join();
+    return result;
+}
+
+fn countRows(connection: borrow mut Connection) -> i64? {
+    let none = Params.create();
+    return match (connection.scalar("SELECT count(*) FROM t", borrow none)) {
+        Ok(Some(SqliteValue.Integer(n))) => n,
+        _ => null,
+    };
+}
+
+@test
+fn anInterruptStopsAReadAndKeepsTheTransaction() -> Result<void, TestFailure> {
+    var c = Connection.open(":memory:")!;
+    c.executeScript("CREATE TABLE t(x); BEGIN; INSERT INTO t VALUES (1)")!;
+    let result = interrupted(mut c, LONG_COUNT);
+    Check.isTrue(result is Err(SqliteError.Interrupted), "the count is interrupted")?;
+    if (result is Err(e)) {
+        Check.equalText("interrupted", e.messageText()!.view())?;
+    }
+    Check.isTrue(c.inTransaction(), "the transaction stays open")?;
+    Check.isTrue(countRows(mut c) == Some(1i64), "with its row")?;
+    // A join's nested scans stop too.
+    c.executeScript("CREATE TABLE big(x); INSERT INTO big WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 2000) SELECT i FROM r")!;
+    Check.isTrue(interrupted(mut c, LONG_SCAN) is Err(SqliteError.Interrupted), "a nested scan is interrupted")?;
+    c.commit()!;
+    Check.isTrue(countRows(mut c) == Some(1i64), "committed")?;
+    c.close()!;
+    return Ok();
+}
+
+@test
+fn anInterruptedWriteEndsItsTransaction() -> Result<void, TestFailure> {
+    var c = Connection.open(":memory:")!;
+    c.executeScript("CREATE TABLE t(x); BEGIN; INSERT INTO t VALUES (1)")!;
+    Check.isTrue(interrupted(mut c, LONG_INSERT) is Err(SqliteError.Interrupted), "the insert is interrupted")?;
+    Check.isTrue(!c.inTransaction(), "the transaction is over")?;
+    Check.isTrue(countRows(mut c) == Some(0i64), "rolled back, the earlier row too")?;
+    // Outside a transaction, the statement alone is undone.
+    c.executeScript("INSERT INTO t VALUES (2)")!;
+    Check.isTrue(interrupted(mut c, LONG_INSERT) is Err(SqliteError.Interrupted), "interrupted again")?;
+    Check.isTrue(countRows(mut c) == Some(1i64), "the committed row stays")?;
+    c.close()!;
+    return Ok();
+}
+
+@test
+fn anInterruptWhileIdleStopsNothing() -> Result<void, TestFailure> {
+    var c = Connection.open(":memory:")!;
+    c.executeScript("CREATE TABLE t(x); INSERT INTO t VALUES (1)")!;
+    let handle = c.interruptHandle();
+    handle.interrupt();
+    Check.isTrue(handle.isInterrupted(), "pending")?;
+    Check.isTrue(countRows(mut c) == Some(1i64), "the next statement runs")?;
+    Check.isTrue(!handle.isInterrupted(), "and cleared it")?;
+    c.close()!;
+    return Ok();
+}

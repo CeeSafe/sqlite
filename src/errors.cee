@@ -22,6 +22,8 @@ public enum SqliteError {
     Busy(ByteString),
     /// The database, or a file beside it, can only be read, and a statement would write it (SQLITE_READONLY).
     ReadOnly(ByteString),
+    /// The statement was stopped by `InterruptHandle.interrupt` (SQLITE_INTERRUPT, "interrupted").
+    Interrupted,
     /// RAISE(IGNORE) in a trigger: the row is skipped, and the statement goes on.
     RaiseIgnore,
 }
@@ -40,6 +42,7 @@ impl SqliteError {
         SqliteError.Unsupported(m) => m.view(),
         SqliteError.Busy(m) => m.view(),
         SqliteError.ReadOnly(m) => m.view(),
+        SqliteError.Interrupted => "interrupted",
         SqliteError.RaiseIgnore => "RAISE(IGNORE)",
     };
 

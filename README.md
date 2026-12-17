@@ -653,14 +653,21 @@ lease.get().execute(…)?;
 Choices where the C# concept does not fit CeeSafe:
 
 - **Errors** are `Result<T, SqliteError>`; `SqliteError.Busy` is new, for "database is locked", and
-  `SqliteError.ReadOnly` for "attempt to write a readonly database" (SQLITE_READONLY). `SqliteError.Io`'s message
-  is SQLite's "disk I/O error" (SQLITE_IOERR); its `IoError` says what the system answered.
+  `SqliteError.ReadOnly` for "attempt to write a readonly database" (SQLITE_READONLY), and `SqliteError.Interrupted`
+  for "interrupted" (SQLITE_INTERRUPT). `SqliteError.Io`'s message is SQLite's "disk I/O error" (SQLITE_IOERR); its
+  `IoError` says what the system answered.
 - **Read-only connections.** `Connection.openReadOnly(path)` opens as SQLITE_OPEN_READONLY (`sqlite3 -readonly`):
   the file must exist, statements that would write are refused, BEGIN IMMEDIATE and EXCLUSIVE are read
   transactions, TEMP tables are the connection's own. In WAL mode with a log and `-shm` it may write, PRAGMA
   wal_checkpoint fails with "disk I/O error", as in sqlite.org's 3.54.1, which tries to write the database it
   opened for reading (Apple's sqlite3 3.54.0 answers "attempt to write a readonly database"). `Connection.open` opens a file it may not write so too, as
   unixOpen falls back to reading.
+- **Interrupts** (decision 0002 §2.3, `tests/interrupt_tests.cee`): `connection.interruptHandle()` gives an
+  `InterruptHandle` other threads may share; its `interrupt()` stops the running statement at its next row with
+  `SqliteError.Interrupted`, as sqlite3_interrupt does. As in SQLite, an interrupted statement that writes ends its
+  whole transaction, rolled back; one that only reads leaves the transaction as it was; an interrupt raised while
+  no statement runs is cleared when the next starts. The executor checks it for each row of a scan, seek, nested
+  loop and recursive step; waits for another connection's lock (the busy timeout) are not interrupted.
 - **Lifetimes.** There is no IDisposable: a `Connection` closes when it is dropped (rolling back), and `close()`
   says whether that rollback worked. A `PooledConnection` gives its connection back when dropped.
   `transaction(work)` takes a function rather than handing out a transaction object, so a transaction cannot

@@ -36,6 +36,9 @@ public struct Session {
     databaseNames: Vector<ByteString>;
     databasePaths: Vector<OsString>;
     databaseShownPaths: Vector<OsString>;
+    /// Set by an `InterruptHandle` to stop the running statement (sqlite3_interrupt); cleared when a statement
+    /// starts.
+    interrupt: Arc<AtomicBool>;
     /// Each database's hold on the shared in-memory database it is (decision 0001), null for the others. The hold
     /// is let go after the database's pager closes, and the last one removes the file.
     databaseLeases: Vector<SharedMemoryLease?>;
@@ -126,6 +129,7 @@ public struct Session {
             databasePaths: paths,
             databaseShownPaths: shownPaths,
             databaseLeases: leases,
+            interrupt: Arc<AtomicBool>.create(AtomicBool.create(false))?,
             tempIndex: null,
             pinnedDatabase: null,
             changes: 0,
@@ -347,13 +351,22 @@ public struct Session {
             Some(kept) => kept,
             null => Parser.parseStatement(written)?,
         };
+        // An interrupt raised before the statement starts stops nothing, as in SQLite, which clears it when a
+        // statement starts with none running.
+        this.interrupt.get().store(false);
         this.lockFor(borrow stmt)?;
         this.beginStatementAll();
         this.conflictFailure = null;
         this.runningChanges = 0;
         let result = this.run(borrow stmt, text, params);
+        let writes = statementWrites(borrow stmt);
         this.keepParsed(written, stmt);
-        let failure = replace(mut this.conflictFailure, null);
+        var failure = replace(mut this.conflictFailure, null);
+        // An interrupted statement that writes ends its whole transaction, as in SQLite (sqlite3VdbeHalt); one that
+        // only reads undoes nothing.
+        if (result is Err(SqliteError.Interrupted) && writes) {
+            failure = ConflictAction.Rollback;
+        }
         let keep = result.isOk() || failure == Some(ConflictAction.Fail);
         if (result.isOk()) {
             this.endStatementAll();
@@ -748,6 +761,15 @@ struct DatabaseState {
 /// The databases of a session: main, TEMP once used, and those ATTACH added. One at a time is active (in the
 /// session's own fields), which is where DDL and writes go; reads go to each table's own database.
 impl Session {
+    /// `Err(Interrupted)` once an `InterruptHandle` asked the running statement to stop: the executor calls it for
+    /// each row it steps over.
+    fn checkInterrupt(borrow this) -> Result<void, SqliteError> {
+        if (this.interrupt.get().load()) {
+            return Err(SqliteError.Interrupted);
+        }
+        return Ok();
+    }
+
     fn databaseCount(borrow this) -> usize => this.databaseNames.length;
 
     /// The database called `name` (`main`, `temp`, or an attached one), if there is one.

@@ -2216,6 +2216,7 @@ fn seekLevel(
         }
     }
     loop {
+        db.checkInterrupt()?;
         if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
             return Ok();
         }

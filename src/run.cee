@@ -106,6 +106,7 @@ fn phasedScan(
     var record = Vector<SqliteValue>.create();
     clearSlot(table, mut frame.slots[source.slot])?;
     loop {
+        db.checkInterrupt()?;
         if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
             return Ok();
         }
@@ -343,6 +344,7 @@ fn runRecursive(
         binary.push(collations[i] ?? Collation.Binary)?;
     }
     loop {
+        db.checkInterrupt()?;
         var next = Vector<Vector<SqliteValue>>.create();
         for (row in pending.drain()) {
             if (plan.distinct) {
@@ -482,6 +484,7 @@ fn loopLevel(
             // The record each row is decoded into: it keeps the room of the values the slot let go.
             var record = Vector<SqliteValue>.create();
             loop {
+                db.checkInterrupt()?;
                 if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
                     return Ok();
                 }
@@ -511,6 +514,7 @@ fn loopLevel(
             var rows = sourceRows(borrow source.kind, frame, db)?;
             var rowId: i64 = 0;
             for (values in rows.drain()) {
+                db.checkInterrupt()?;
                 if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
                     return Ok();
                 }

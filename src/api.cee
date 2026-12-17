@@ -172,6 +172,22 @@ struct SplitScript {
 /// How many texts a connection keeps split.
 const SCRIPTS_KEPT: usize = 16;
 
+/// Stops the statement a connection is running, as sqlite3_interrupt does: `interrupt()` makes it fail at its next
+/// row with `SqliteError.Interrupted` ("interrupted"). A statement that writes then ends its whole transaction,
+/// rolled back, as in SQLite; one that only reads undoes nothing. An interrupt raised while no statement runs stops
+/// nothing: the flag is cleared when a statement starts. A handle may be sent to and shared by other threads.
+public struct InterruptHandle {
+    flag: Arc<AtomicBool>;
+
+    /// Asks the running statement to stop.
+    public fn interrupt(borrow this) {
+        this.flag.get().store(true);
+    }
+
+    /// Whether an interrupt is pending: raised, and not yet cleared by a statement's start.
+    public fn isInterrupted(borrow this) -> bool => this.flag.get().load();
+}
+
 public struct Connection {
     session: Session;
     /// The texts run last, split into their statements, with the parameters each takes.
@@ -214,6 +230,11 @@ public struct Connection {
             },
         );
     }
+
+    /// A handle that stops the statement this connection is running, from another thread (sqlite3_interrupt): see
+    /// `InterruptHandle`.
+    public fn interruptHandle(borrow this) -> InterruptHandle =>
+        InterruptHandle { flag: this.session.interrupt.clone() };
 
     /// Closes the connection, rolling back a transaction it left open.
     public fn close(this) -> Result<void, SqliteError> {
