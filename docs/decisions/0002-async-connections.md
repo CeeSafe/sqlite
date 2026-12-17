@@ -1,7 +1,8 @@
 # Decision 0002 — An async connection API
 
-- Status: **Proposed**, 2026-12-17. Not implemented: this records the design for the owner to accept, change or
-  refuse.
+- Status: **Accepted** by the owner, 2026-12-17, every question of §6 answered as recommended (1 the thin layer; 2 in
+  this package; 3 `Async.blocking` per call; 4 the interrupt, first and on its own; 5 after 0001). Proposed the same
+  day.
 - Raised by: Laravel for Rust's port to CeeSafe, `CEESAFE_GAPS.md` section "sqlite" (checked against e13adbf): "The
   API is blocking only: no async connection", a workaround for "every query from an async handler, migration or
   command": "each call runs in `Async.blocking`".
@@ -36,7 +37,7 @@ reads through `AsyncFiles`) would put an `await` on every page read of every b-t
 since a regular file is always ready (§40.4, `AsyncFiles`), so it would be slower, and it would split the engine into
 two colours. Nothing in an in-process engine is waiting for the outside world except locks.
 
-## 2. Decision (proposed)
+## 2. Decision
 
 A thin async layer over the blocking engine, in this package, with no change to the executor:
 

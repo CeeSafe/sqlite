@@ -1,7 +1,7 @@
 # Decision 0001 — Named in-memory databases shared by the connections of a process
 
-- Status: **Proposed**, 2026-12-17. Not implemented: this records the design for the owner to accept, change or
-  refuse.
+- Status: **Accepted** by the owner, 2026-12-17, every question of §6 answered as recommended (1 in-memory forms only;
+  2 file locks; 3 the registry; 4 keep refusing `:memory:` in a pool; 5 ATTACH included). Proposed the same day.
 - Raised by: Laravel for Rust's port to CeeSafe, `CEESAFE_GAPS.md` section "sqlite" (checked against e13adbf):
   "`:memory:` is a private database for each connection, as in SQLite, and there is no pool to keep one connection
   open." Laravel's tests use `sqlite::memory:` and expect every query of a test to see one database; the port uses a
@@ -49,7 +49,7 @@ connections of one process to one file are already kept apart by SQLite's file l
 README "The pool and threads"). A shared in-memory database is then *a private file that several connections open*,
 found by its name and removed when the last of them closes.
 
-## 2. Decision (proposed)
+## 2. Decision
 
 ### 2.1 The names
 
