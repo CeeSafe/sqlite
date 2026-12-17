@@ -34,7 +34,7 @@ pure-managed C# engine `CosmoNova.Engine.Sqlite` from CosmoStack.
 | CREATE and DROP of tables, indexes and views | `Exec/QueryExecutor` (DDL) | `ddl.cee` | done |
 | Triggers | `Exec/QueryExecutor` (`FireTriggers`) | `triggers.cee` | BEFORE and AFTER on tables, INSTEAD OF on views done |
 | ALTER TABLE | `Exec/QueryExecutor` (`ExecuteAlterTable`) | `alter.cee` | RENAME TO, RENAME COLUMN, ADD COLUMN, DROP COLUMN done, with views and triggers following renames |
-| PRAGMAs, pragma_* table functions | `Exec/QueryExecutor` (`ExecutePragma`) | `pragma.cee`, `integrity.cee` | schema pragmas, header fields, integrity_check and quick_check done |
+| PRAGMAs, pragma_* table functions | `Exec/QueryExecutor` (`ExecutePragma`) | `pragma.cee`, `integrity.cee` | schema pragmas (in any attached database: `pragma_table_info('t', 'aux')`), header fields, integrity_check and quick_check done |
 | Connection, transactions | `SqliteConnection`, `EngineGlue` | `session.cee` | done: statements commit on their own outside BEGIN, and a failed statement undoes only itself inside it; SAVEPOINT, RELEASE, ROLLBACK TO; OR FAIL and OR ROLLBACK; SQLite's file locks (SHARED, RESERVED, PENDING, EXCLUSIVE; os_unix.c's on POSIX hosts, os_win.c's on Windows), hot journals rolled back, `busy_timeout`, BEGIN IMMEDIATE and EXCLUSIVE, `data_version` |
 | VACUUM, ANALYZE, REINDEX | (refused by the C#) | `vacuum.cee`, `analyze.cee` | done, with VACUUM INTO |
 | TEMP tables, ATTACH | (refused by the C#) | `session.cee` (databases), `select.cee` (names) | done: TEMP tables, views, indexes and triggers (on any database's tables), ATTACH and DETACH, schema-qualified names, SQLite's search order, `database_list` |
@@ -273,6 +273,17 @@ The port fixes what was wrong in the source instead of copying it. Each item has
   C# rebuilt the text from tokens (`VARCHAR ( 10 )` became `VARCHAR(10)`, `DEFAULT -1` became `-`).
 - **Pragmas.** `table_info` leaves out generated columns; `index_list` gives SQLite's order, origins and partial
   flags; `user_version` and `application_id` live in the database header (`pragmasDescribeTheSchema`).
+- **Pragma functions and schemas** (`pragmaFunctionsTakeASchema`, `pragmaFunctionsTakeTheSchemaAsAParameter`):
+  `table_info`, `table_xinfo`, `index_list`, `index_info`, `index_xinfo` and `foreign_key_list` take the schema
+  as a second argument (`pragma_table_xinfo(?, ?)`), and without one find the table or index in TEMP, main, then
+  the attached databases, as SQLite's do; `PRAGMA aux.table_info(t)` reads aux. The hidden columns `arg` and
+  `schema` hold the arguments as text, an argument may name an earlier FROM item's column
+  (`FROM sqlite_schema m, pragma_table_info(m.name)`), a schema that names no database is "unknown database
+  'x'", and too many arguments is SQLite's "too many arguments on pragma_table_info() - max 2". A schema before
+  the function (`aux.pragma_table_info('t')`) is accepted and ignored, as SQLite ignores it for an eponymous
+  virtual table: it reads main's `t` there too. The C# took one argument and read main alone. Not done: SQLite
+  also takes the arguments from `WHERE arg = … AND schema = …` constraints on the hidden columns; here they only
+  filter the rows of the call as written.
 - **ALTER TABLE.** Stored statements are edited where the names stand, as SQLite does, so definitions stay as
   written; RENAME TO renames automatic indexes, index ON clauses and other tables' REFERENCES; RENAME COLUMN
   follows into REFERENCES t(column) clauses; ADD COLUMN goes after the last column definition and refuses what

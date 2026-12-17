@@ -48,10 +48,18 @@ enum SourceKind {
     Cte(usize),
     /// A recursive CTE's current step.
     Working(usize),
-    /// A pragma_* table-valued function: the pragma's name and its argument.
-    Pragma(ByteString, XExpr?),
+    /// A pragma_* table-valued function.
+    Pragma(PragmaSource),
     /// json_each, json_tree, jsonb_each or jsonb_tree (json_each.cee).
     JsonEach(JsonEachPlan),
+}
+
+/// A pragma_* table-valued function: the pragma's name, and the values of its hidden columns `arg` and `schema`
+/// where it was given them (`pragma_table_info('t', 'aux')`).
+struct PragmaSource {
+    name: ByteString;
+    argument: XExpr?;
+    schema: XExpr?;
 }
 
 struct SourcePlan {
@@ -980,15 +988,29 @@ fn compileFromItem(
             }
             let isPragma = name.length() > 7 && name.startsWithIgnoreAsciiCase("pragma_");
             let columnNames = (if (isPragma) pragmaColumns(name.sliceFrom(7)) else null) ?? {
+                if (borrow f.schema is Some(schema)) {
+                    var qualified = schema.clone()?;
+                    qualified.append(".")?;
+                    qualified.append(name)?;
+                    return Err(namedError("no such table: ", qualified.view()));
+                }
                 return Err(namedError("no such table: ", name));
             };
-            var argument: XExpr? = null;
-            if (f.args.length > 1) {
-                return Err(namedError("too many arguments on ", name));
+            // Its arguments fill its hidden columns in order, as SQLite's pragma virtual tables take them (`arg`,
+            // then `schema`); they may name the columns of the FROM items before it.
+            let hidden = pragmaHidden(name.sliceFrom(7));
+            let most: usize = (if (hidden.argument) 1 else 0) + (if (hidden.schema) 1 else 0);
+            if (f.args.length > most) {
+                // SQLite names the module as it registered it, in lower case.
+                var message = ownedText("too many arguments on ")?;
+                message.append(asciiLower(name)?.view())?;
+                message.append("() - max ")?;
+                message.append(if (most == 2) "2" else if (most == 1) "1" else "0")?;
+                return Err(sqlError(message.view()));
             }
-            if (f.args.length == 1) {
-                argument = compiler.compile(borrow f.args[0], db)?;
-            }
+            var args = compileJsonEachArguments(compiler, f.args.view(), scope, db)?;
+            let schemaArgument = if (args.length == 2) args.pop() else null;
+            let argument = args.pop();
             var columns = Vector<ScopeColumn>.create();
             for (c in columnNames) {
                 columns.push(
@@ -1000,14 +1022,18 @@ fn compileFromItem(
                     },
                 )?;
             }
-            columns.push(
-                ScopeColumn {
-                    name: ownedText("arg")?,
-                    affinity: Affinity.Blob,
-                    collation: Collation.Binary,
-                    hidden: true,
-                },
-            )?;
+            for (k in 0..2) {
+                if ((k == 0 && hidden.argument) || (k == 1 && hidden.schema)) {
+                    columns.push(
+                        ScopeColumn {
+                            name: ownedText(if (k == 0) "arg" else "schema")?,
+                            affinity: Affinity.Blob,
+                            collation: Collation.Binary,
+                            hidden: true,
+                        },
+                    )?;
+                }
+            }
             let count = columns.length;
             let alias = if (borrow f.alias is Some(a)) a.clone()? else ownedText(name)?;
             scope.sources.push(
@@ -1022,7 +1048,13 @@ fn compileFromItem(
             )?;
             sources.push(
                 SourcePlan {
-                    kind: SourceKind.Pragma(ownedText(name.sliceFrom(7))?, argument),
+                    kind: SourceKind.Pragma(
+                        PragmaSource {
+                            name: ownedText(name.sliceFrom(7))?,
+                            argument: argument,
+                            schema: schemaArgument,
+                        },
+                    ),
                     slot: slot,
                     columnCount: count,
                     left: false,
@@ -1609,9 +1641,9 @@ fn withoutCollate(e: borrow Expr) -> borrow Expr {
     return e;
 }
 
-/// sqlite_schema's definition: the table whose root is page 1.
+/// sqlite_schema's columns, with the declared types table_info shows for it (upper case, as SQLite gives them).
 fn schemaTableSchema() -> Result<TableSchema, SqliteError> {
-    let definition = "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, rootpage int, sql text)";
+    let definition = "CREATE TABLE sqlite_schema(type TEXT, name TEXT, tbl_name TEXT, rootpage INT, sql TEXT)";
     let Stmt.CreateTable(stmt) = Parser.parseStatement(definition)? else {
         return Err(corrupt("sqlite_schema's definition"));
     };
