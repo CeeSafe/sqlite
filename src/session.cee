@@ -163,6 +163,9 @@ public struct Session {
         if (isPrivate) {
             removeDatabaseFiles(path.view())?;
         }
+        if (borrow mut me.databaseLeases[0] is Some(lease)) {
+            lease.release();
+        }
         return Ok();
     }
 
@@ -173,6 +176,11 @@ public struct Session {
         this.pager.closeLog()?;
         if (this.databaseShownPaths[0].isEmpty() && this.databaseLeases[0].isNull()) {
             removeDatabaseFiles(this.databasePaths[0].view())?;
+        }
+        // The last hold on a shared in-memory database removes its file (on Windows, at a later sweep, since the
+        // pager closes its file when the session is dropped).
+        if (borrow mut this.databaseLeases[0] is Some(lease)) {
+            lease.release();
         }
         return Ok();
     }
@@ -1165,7 +1173,7 @@ impl Session {
         let removedPath = this.databasePaths.remove(i);
         let shown = this.databaseShownPaths.remove(i);
         // Let go once the pager is closed, at the end of this function.
-        let lease = this.databaseLeases.remove(i);
+        var lease = this.databaseLeases.remove(i);
         if (this.tempIndex is Some(t)) {
             if (t > i) {
                 this.tempIndex = t - 1;
@@ -1180,6 +1188,9 @@ impl Session {
         if (shown.isEmpty() && lease.isNull()) {
             let _ = File.remove(removedPath.view());
         }
+        if (borrow mut lease is Some(held)) {
+            held.release();
+        }
         return Ok();
     }
 
@@ -1191,7 +1202,7 @@ impl Session {
             let state = this.stash.remove(i);
             let path = this.databasePaths.remove(i);
             let shown = this.databaseShownPaths.remove(i);
-            let lease = this.databaseLeases.remove(i);
+            var lease = this.databaseLeases.remove(i);
             let _ = this.databaseNames.remove(i);
             if (state is Some(s)) {
                 let pager = s.pager;
@@ -1200,6 +1211,9 @@ impl Session {
             if (shown.isEmpty() && lease.isNull()) {
                 let _ = File.remove(path.view());
                 let _ = File.remove(withSuffix(path.view(), "-journal")?.view());
+            }
+            if (borrow mut lease is Some(held)) {
+                held.release();
             }
         }
         this.tempIndex = null;

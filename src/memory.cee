@@ -112,34 +112,56 @@ fn uriHexDigit(b: u8) -> u8? {
 }
 
 /// A shared in-memory database of the process: its name, its file, and how many databases of sessions have it
-/// open.
+/// open. Once that count is 0 the database is gone, and the next registry operation removes its file.
 struct SharedMemoryDatabase {
     name: ByteString;
     path: OsString;
-    users: usize;
+    users: Arc<AtomicUSize>;
 }
 
 static SHARED_MEMORY: Mutex<Vector<SharedMemoryDatabase>> =
     Mutex<Vector<SharedMemoryDatabase>>.constant(Vector<SharedMemoryDatabase>.empty());
 
-/// One session's hold on a shared in-memory database. Dropping it lets go; the last hold removes the database's
-/// file, so the name then opens an empty database, as in SQLite.
+/// One database's hold on a shared in-memory database. `release` lets go and, for the last hold, removes the
+/// file; a hold dropped without it only lets go, since a drop may run in async code, which must not lock or do I/O
+/// (N0295): the file is then removed by the next registry operation.
 struct SharedMemoryLease {
     name: ByteString;
+    users: Arc<AtomicUSize>;
+    released: bool;
 
     drop {
-        var guard = SHARED_MEMORY.lock();
-        let list = guard.data();
-        for (i in 0..list.length) {
-            if (list[i].name.view() == this.name.view()) {
-                list[i].users -= 1;
-                if (list[i].users == 0) {
-                    let gone = list.remove(i);
-                    let _ = removeDatabaseFiles(gone.path.view());
-                }
-                return;
+        if (!this.released) {
+            let _ = this.users.get().fetchSub(1);
+        }
+    }
+
+    /// Lets go; the last hold removes the database's file.
+    fn release(borrow mut this) {
+        if (this.released) {
+            return;
+        }
+        this.released = true;
+        if (this.users.get().fetchSub(1) == 1) {
+            var guard = SHARED_MEMORY.lock();
+            sweepSharedMemory(guard.data());
+        }
+    }
+}
+
+/// Removes the databases no session holds, and their files; one whose file cannot be removed yet (open elsewhere,
+/// on Windows) stays listed, to be tried again.
+fn sweepSharedMemory(list: borrow mut Vector<SharedMemoryDatabase>) {
+    var i: usize = 0;
+    while (i < list.length) {
+        if (list[i].users.get().load() == 0) {
+            let _ = removeDatabaseFiles(list[i].path.view());
+            if (File.kind(list[i].path.view()) is Ok(null)) {
+                let _ = list.remove(i);
+                continue;
             }
         }
+        i += 1;
     }
 }
 
@@ -147,41 +169,51 @@ struct SharedMemoryLease {
 /// (as a new private file) if no session has it open, unless `mustExist`, when that is SQLITE_CANTOPEN's "unable to
 /// open database file", as SQLite answers a read-only open of a shared name no connection has.
 fn holdSharedMemory(name: ByteStringView, mustExist: bool) -> Result<(OsString, SharedMemoryLease), SqliteError> {
-    // Everything that can fail is done before the count changes, and the lease is made after the lock is let go
-    // (its drop takes the lock).
     let leaseName = ownedText(name)?;
-    let path = holdSharedMemoryPath(name, mustExist)?;
-    return Ok((path, SharedMemoryLease { name: leaseName }));
-}
-
-/// `holdSharedMemory`'s work under the registry's lock: the file, its count raised.
-fn holdSharedMemoryPath(name: ByteStringView, mustExist: bool) -> Result<OsString, SqliteError> {
     var guard = SHARED_MEMORY.lock();
     let list = guard.data();
+    sweepSharedMemory(list);
     for (i in 0..list.length) {
-        if (list[i].name.view() == name) {
-            let path = list[i].path.clone()?;
-            list[i].users += 1;
-            return Ok(path);
+        if (list[i].name.view() != name) {
+            continue;
+        }
+        // Held only while someone holds it: a database whose last hold let go is gone, even before its sweep.
+        var users = list[i].users.get().load();
+        while (users != 0) {
+            match (list[i].users.get().compareExchange(users, users + 1)) {
+                Ok(_) => {
+                    let lease = SharedMemoryLease { name: leaseName, users: list[i].users.clone(), released: false };
+                    return Ok((list[i].path.clone()?, lease));
+                }
+                Err(now) => { users = now; }
+            }
         }
     }
     if (mustExist) {
         return Err(sqlError("unable to open database file"));
     }
     let path = OsString.fromString(privateDatabasePath("sqlite-shared-")?);
-    list.push(SharedMemoryDatabase { name: ownedText(name)?, path: path.clone()?, users: 1 })?;
-    return Ok(path);
+    let users = Arc<AtomicUSize>.create(AtomicUSize.create(1))?;
+    list.push(SharedMemoryDatabase { name: ownedText(name)?, path: path.clone()?, users: users.clone() })?;
+    return Ok((path, SharedMemoryLease { name: leaseName, users: users, released: false }));
 }
 
-/// How many databases of sessions have the shared in-memory database `name` open, and its file; null when the
-/// process has none of that name (for tests).
+/// How many databases of sessions hold the shared in-memory database `name`, and its file; null when the process
+/// has none of that name held (for tests).
 fn sharedMemoryUsers(name: StringView) -> Result<(usize, OsString)?, AllocError> {
     var guard = SHARED_MEMORY.lock();
     let list = guard.data();
     for (i in 0..list.length) {
-        if (list[i].name.view() == name) {
-            return Ok((list[i].users, list[i].path.clone()?));
+        let users = list[i].users.get().load();
+        if (list[i].name.view() == name && users != 0) {
+            return Ok((users, list[i].path.clone()?));
         }
     }
     return Ok(null);
+}
+
+/// Removes the files of shared in-memory databases no session holds any more (for tests).
+fn sweepSharedMemoryNow() {
+    var guard = SHARED_MEMORY.lock();
+    sweepSharedMemory(guard.data());
 }

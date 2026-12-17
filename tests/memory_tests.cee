@@ -80,6 +80,18 @@ fn aSharedMemoryDatabaseLastsWhileAConnectionHasIt() -> Result<void, TestFailure
     let none = Params.create();
     Check.isTrue(again.query("SELECT * FROM t", borrow none).isErr(), "a new, empty database")?;
     again.close()!;
+    // The last hold dropped without close lets go at once (a drop may run in async code, which must not do I/O),
+    // and the file goes at the next registry operation.
+    var dropped = OsString.create();
+    {
+        var only = Connection.open("file:mt-life3?mode=memory&cache=shared")!;
+        only.executeScript("CREATE TABLE t(x)")!;
+        let (_, file) = sharedMemoryUsers("mt-life3")!!;
+        dropped = file;
+    }
+    Check.isTrue(sharedMemoryUsers("mt-life3")!.isNull(), "a dropped last hold ends it")?;
+    sweepSharedMemoryNow();
+    Check.isTrue(File.kind(dropped.view())!.isNull(), "its file goes at the next sweep")?;
     // ATTACH holds it too, and DETACH lets go.
     var host = Connection.open(":memory:")!;
     host.executeScript("ATTACH 'file:mt-life2?mode=memory&cache=shared' AS m; CREATE TABLE m.t(x)")!;

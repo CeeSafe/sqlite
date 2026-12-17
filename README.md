@@ -543,7 +543,9 @@ The port fixes what was wrong in the source instead of copying it. Each item has
   database attached twice to one connection is "database is already attached", and `openReadOnly` of a name no
   connection has is "unable to open database file", as in SQLite. Differences from SQLite, as decided:
   - it is a private file in the temporary directory, as `:memory:` is here, removed by the last connection to let
-    go (a dropped connection lets go too); a process that is killed leaves it;
+    go; a connection dropped without `close` lets go too, and its file is removed by the next open of a shared
+    name or close of one (a drop may run in async code, which must not lock or do I/O); a process that is killed
+    leaves it;
   - its connections are kept apart by the file's locks, not by SQLite's shared-cache table locks: where SQLite
     fails at once with "database table is locked" (a reader of a table another connection's open transaction wrote,
     a second writer), here the reader sees the last commit and the second writer waits for its busy timeout, then
