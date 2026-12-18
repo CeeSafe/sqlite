@@ -1172,8 +1172,12 @@ fn neededColumns(core: borrow CorePlan, slot: usize, count: usize) -> Result<Vec
             slot,
             mut needed,
         ) && markOptional(borrow source.groupOn, slot, mut needed);
-        if (borrow source.kind is SourceKind.Pragma(_, argument)) {
-            known = known && markOptional(argument, slot, mut needed);
+        if (borrow source.kind is SourceKind.Pragma(pragma)) {
+            known = known && markOptional(borrow pragma.argument, slot, mut needed) && markOptional(
+                borrow pragma.schema,
+                slot,
+                mut needed,
+            );
         }
         if (borrow source.kind is SourceKind.JsonEach(each)) {
             known = known && markOptional(borrow each.json, slot, mut needed) && markOptional(
@@ -2212,6 +2216,7 @@ fn seekLevel(
         }
     }
     loop {
+        db.checkInterrupt()?;
         if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
             return Ok();
         }

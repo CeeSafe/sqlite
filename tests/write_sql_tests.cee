@@ -937,3 +937,78 @@ fn tempTablesAndAttachedDatabases() -> Result<void, TestFailure> {
     Check.equalText(askSqlite("out/attach-theirs.db", "SELECT type, name FROM sqlite_schema ORDER BY name")?.view(), askSqlite("out/attach-ours.db", "SELECT type, name FROM sqlite_schema ORDER BY name")?.view())?;
     return Ok();
 }
+
+@test
+fn pragmaFunctionsTakeASchema() -> Result<void, TestFailure> {
+    // pragma_table_info and the others take the schema as a second argument, and search TEMP, main and the
+    // attached databases in order without one; `aux.pragma_table_info(…)` reads main's table, as SQLite ignores
+    // a schema before an eponymous virtual table; the hidden columns `arg` and `schema` hold the arguments.
+    freshPath("out/pragma-schema-aux-theirs.db");
+    freshPath("out/pragma-schema-aux-ours.db");
+    sameSessionWith("pragma-schema", """
+        CREATE TABLE t(x INT PRIMARY KEY, y TEXT DEFAULT 'd')
+        CREATE TABLE only_main(q)
+        CREATE INDEX only_main_q ON only_main(q)
+        ATTACH 'AUXFILE' AS aux
+        CREATE TABLE aux.p(id INTEGER PRIMARY KEY)
+        CREATE TABLE aux.t(a, b NOT NULL, c REFERENCES p(id) ON DELETE CASCADE, g AS (a + 1))
+        CREATE INDEX aux.t_bc ON t(b, c DESC)
+        CREATE UNIQUE INDEX aux.t_a ON t(a) WHERE a > 0
+        CREATE TABLE aux.only_aux(z COLLATE NOCASE)
+        SELECT * FROM pragma_table_info('t')
+        SELECT * FROM pragma_table_info('t', 'main')
+        SELECT * FROM pragma_table_info('t', 'aux')
+        SELECT * FROM pragma_table_info('t', 'AUX')
+        SELECT * FROM pragma_table_xinfo('t', 'aux')
+        SELECT * FROM pragma_table_info('only_aux')
+        SELECT * FROM pragma_table_info('only_aux', 'main')
+        SELECT * FROM pragma_table_info('sqlite_schema', 'aux')
+        SELECT * FROM pragma_index_list('t')
+        SELECT * FROM pragma_index_list('t', 'aux')
+        SELECT * FROM pragma_index_info('t_bc', 'aux')
+        SELECT * FROM pragma_index_info('t_bc', 'main')
+        SELECT * FROM pragma_index_xinfo('t_bc')
+        SELECT * FROM pragma_index_xinfo('only_main_q', 'main')
+        SELECT * FROM pragma_foreign_key_list('t', 'aux')
+        SELECT * FROM pragma_foreign_key_list('t')
+        SELECT name, arg, schema FROM pragma_table_info('t', 'Aux')
+        SELECT name, arg, schema FROM pragma_index_list('t')
+        SELECT typeof(arg), typeof(schema) FROM pragma_table_info('only_main')
+        SELECT name, schema FROM pragma_table_info('only_main', NULL)
+        SELECT count(*) FROM pragma_table_info(NULL, 'aux')
+        SELECT name FROM pragma_index_list('t', x'617578')
+        SELECT m.name, p.name FROM aux.sqlite_schema m, pragma_table_info(m.name, 'aux') p WHERE m.type = 'table' ORDER BY 1, 2
+        SELECT m.name, p.name FROM sqlite_schema m JOIN pragma_index_list(m.name) p ORDER BY 1, 2
+        SELECT * FROM aux.pragma_table_info('t')
+        SELECT * FROM nosuch.pragma_table_info('t')
+        SELECT * FROM aux.pragma_index_list('t') AS p
+        SELECT seq, name FROM aux.pragma_database_list
+        SELECT * FROM pragma_table_info('t', 'nosuch')
+        SELECT * FROM pragma_table_info('nosuch', 'nosuch')
+        SELECT * FROM pragma_table_info('t', 'it''s')
+        SELECT * FROM pragma_table_info('t', 'temporary')
+        SELECT * FROM pragma_table_info('t', 'aux', 1)
+        SELECT * FROM pragma_index_xinfo('t_bc', 'aux', 1)
+        SELECT * FROM pragma_database_list(1)
+        SELECT * FROM pragma_collation_list('x')
+        SELECT * FROM pragma_table_list('t', 'aux')
+        SELECT * FROM aux.nosuch(1)
+        SELECT * FROM pragma_table_info('t', 'temp')
+        SELECT name FROM pragma_table_info('sqlite_schema', 'temp')
+        CREATE TEMP TABLE t(tmp)
+        SELECT name FROM pragma_table_info('t')
+        SELECT name FROM pragma_table_info('t', 'temp')
+        SELECT name FROM pragma_table_info('t', 'main')
+        PRAGMA aux.table_info(t)
+        PRAGMA aux.index_list(t)
+        PRAGMA main.index_xinfo(only_main_q)
+        PRAGMA table_info(only_aux)
+        PRAGMA nosuch.table_info(t)
+        """, "out/pragma-schema-aux-theirs.db", "out/pragma-schema-aux-ours.db")?;
+    // sqlite_schema keeps each CREATE without its schema (`CREATE TABLE p(…)` for `CREATE TABLE aux.p(…)`), as
+    // SQLite does: a kept `aux.p` is a malformed schema to sqlite3.
+    Check.equalText("ok\n", askSqlite("out/pragma-schema-aux-ours.db", "PRAGMA integrity_check")?.view())?;
+    let query = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+    Check.equalText(askSqlite("out/pragma-schema-aux-theirs.db", query)?.view(), askSqlite("out/pragma-schema-aux-ours.db", query)?.view())?;
+    return Ok();
+}

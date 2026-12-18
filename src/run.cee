@@ -106,6 +106,7 @@ fn phasedScan(
     var record = Vector<SqliteValue>.create();
     clearSlot(table, mut frame.slots[source.slot])?;
     loop {
+        db.checkInterrupt()?;
         if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
             return Ok();
         }
@@ -255,17 +256,42 @@ fn sourceRows(
             }
             return Ok(copy);
         }
-        SourceKind.Pragma(name, argument) => {
-            var text: ByteString? = null;
-            if (argument is Some(a)) {
+        SourceKind.Pragma(pragma) => {
+            // A pragma's arguments are text (sqlite3_value_text), keeping their bytes; NULL is no argument.
+            var argument: ByteString? = null;
+            if (borrow pragma.argument is Some(a)) {
                 let v = evaluate(a, frame, db)?;
-                // A pragma's argument keeps its bytes.
-                text = valueText(borrow v)?;
+                if (!(v is SqliteValue.Null)) {
+                    argument = valueText(borrow v)?;
+                }
             }
-            var rows = pragmaRows(name.view(), text, db)?;
-            // The hidden argument column.
+            var schema: ByteString? = null;
+            if (borrow pragma.schema is Some(s)) {
+                let v = evaluate(s, frame, db)?;
+                if (!(v is SqliteValue.Null)) {
+                    schema = valueText(borrow v)?;
+                }
+            }
+            let schemaView: ByteStringView? = match (borrow schema) {
+                Some(s) => s.view(),
+                null => null,
+            };
+            var rows = pragmaRows(pragma.name.view(), borrow argument, schemaView, db)?;
+            // The hidden columns hold the arguments, as given.
+            let hidden = pragmaHidden(pragma.name.view());
             for (i in 0..rows.length) {
-                rows[i].push(SqliteValue.Null)?;
+                if (hidden.argument) {
+                    rows[i].push(match (borrow argument) {
+                        Some(a) => SqliteValue.textOfBytes(a.bytes())?,
+                        null => SqliteValue.Null,
+                    })?;
+                }
+                if (hidden.schema) {
+                    rows[i].push(match (borrow schema) {
+                        Some(s) => SqliteValue.textOfBytes(s.bytes())?,
+                        null => SqliteValue.Null,
+                    })?;
+                }
             }
             return Ok(rows);
         }
@@ -318,6 +344,7 @@ fn runRecursive(
         binary.push(collations[i] ?? Collation.Binary)?;
     }
     loop {
+        db.checkInterrupt()?;
         var next = Vector<Vector<SqliteValue>>.create();
         for (row in pending.drain()) {
             if (plan.distinct) {
@@ -457,6 +484,7 @@ fn loopLevel(
             // The record each row is decoded into: it keeps the room of the values the slot let go.
             var record = Vector<SqliteValue>.create();
             loop {
+                db.checkInterrupt()?;
                 if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
                     return Ok();
                 }
@@ -486,6 +514,7 @@ fn loopLevel(
             var rows = sourceRows(borrow source.kind, frame, db)?;
             var rowId: i64 = 0;
             for (values in rows.drain()) {
+                db.checkInterrupt()?;
                 if (sink.stopAfter is Some(n) && sink.rows.length >= n) {
                     return Ok();
                 }

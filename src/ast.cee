@@ -238,6 +238,9 @@ struct SubquerySource {
 }
 
 struct TableFunctionSource {
+    /// The schema written before the name (`aux.pragma_table_info(…)`): SQLite ignores it for an eponymous
+    /// virtual table, and names it only in "no such table".
+    schema: ByteString?;
     name: ByteString;
     args: Vector<Expr>;
     alias: ByteString?;
@@ -765,6 +768,7 @@ fn cloneFromItem(item: borrow FromItem) -> Result<FromItem, AllocError> => match
     FromItem.TableFunction(f) => Ok(
         FromItem.TableFunction(
             TableFunctionSource {
+                schema: cloneString(borrow f.schema)?,
                 name: f.name.clone()?,
                 args: cloneExprList(borrow f.args)?,
                 alias: cloneString(borrow f.alias)?,

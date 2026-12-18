@@ -105,22 +105,93 @@ fn pragmaInteger(value: ByteStringView) -> i64? {
     return value.parseInt<i64>();
 }
 
-/// The rows a pragma gives for `argument` (a table or index name, where it takes one).
+/// The hidden columns of a pragma_* function, which its arguments fill in order: `arg` for a pragma that takes
+/// one (SQLite's PragFlg_Result1) and `schema` for one that may name a database (PragFlg_SchemaOpt).
+struct PragmaHidden {
+    argument: bool;
+    schema: bool;
+}
+
+fn pragmaHidden(name: ByteStringView) -> PragmaHidden {
+    for (n in ["table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"]) {
+        if (name.equalsIgnoreAsciiCase(n)) {
+            return PragmaHidden { argument: true, schema: true };
+        }
+    }
+    return PragmaHidden { argument: name.equalsIgnoreAsciiCase("table_list"), schema: false };
+}
+
+/// Whether `name` is the schema table's, which table_info describes in any database.
+fn namesSchemaTable(name: ByteStringView) -> bool =>
+    name.equalsIgnoreAsciiCase("sqlite_schema") || name.equalsIgnoreAsciiCase("sqlite_master");
+
+/// The rows a pragma gives for `argument` (a table or index name, where it takes one), in the database `schema`
+/// names, else (as SQLite's sqlite3LocateTable and sqlite3FindIndex search) in TEMP, main, then the attached
+/// databases in order. A schema that names no database is SQLite's "unknown database 'x'", as its pragma virtual
+/// tables quote it.
 fn pragmaRows(
     name: ByteStringView,
-    argument: ByteString?,
+    argument: borrow ByteString?,
+    schema: ByteStringView?,
     db: borrow mut Session,
 ) -> Result<Vector<Vector<SqliteValue>>, SqliteError> {
-    var rows = Vector<Vector<SqliteValue>>.create();
-    let arg = match (borrow argument) {
+    let arg = match (argument) {
         Some(a) => a.view(),
         null => "",
     };
+    if (!pragmaHidden(name).schema) {
+        return pragmaRowsHere(name, arg, db);
+    }
+    let index = name.equalsIgnoreAsciiCase("index_info") || name.equalsIgnoreAsciiCase("index_xinfo");
+    var target: usize? = null;
+    if (schema is Some(s)) {
+        target = db.databaseIndex(s);
+        if (target.isNull()) {
+            if (!s.equalsIgnoreAsciiCase("temp")) {
+                return Err(namedError("unknown database ", quotedText(s)?.view()));
+            }
+            // SQLite's TEMP database always exists; here it is made by the first TEMP object, so until then it
+            // has nothing but its schema table.
+            if (index || !namesSchemaTable(arg)) {
+                return Ok(Vector<Vector<SqliteValue>>.create());
+            }
+        }
+    } else if (!namesSchemaTable(arg)) {
+        let anywhere: ByteString? = null;
+        target = if (index) db.findObject(borrow anywhere, "index", arg)? else db.findTable(borrow anywhere, arg)?;
+    }
+    let Some(i) = target else {
+        return pragmaRowsHere(name, arg, db);
+    };
+    let previous = db.swapTo(i);
+    let rows = pragmaRowsHere(name, arg, db);
+    let _ = db.swapTo(previous);
+    return rows;
+}
+
+/// `text` in single quotes, a quote in it doubled (SQLite's %Q).
+fn quotedText(text: ByteStringView) -> Result<ByteString, AllocError> {
+    var out = ownedText("'")?;
+    for (b in text.bytes()) {
+        out.appendByte(b)?;
+        if (b == 39) {
+            out.appendByte(b)?;
+        }
+    }
+    out.append("'")?;
+    return Ok(out);
+}
+
+/// `pragmaRows` in the active database.
+fn pragmaRowsHere(
+    name: ByteStringView,
+    arg: ByteStringView,
+    db: borrow mut Session,
+) -> Result<Vector<Vector<SqliteValue>>, SqliteError> {
+    var rows = Vector<Vector<SqliteValue>>.create();
     if (name.equalsIgnoreAsciiCase("table_info") || name.equalsIgnoreAsciiCase("table_xinfo")) {
         let extended = name.equalsIgnoreAsciiCase("table_xinfo");
-        let table = if (arg.equalsIgnoreAsciiCase(
-            "sqlite_schema",
-        ) || arg.equalsIgnoreAsciiCase("sqlite_master")) schemaTableSchema()? else match (db.catalog.table(arg)?) {
+        let table = if (namesSchemaTable(arg)) schemaTableSchema()? else match (db.catalog.table(arg)?) {
             Some(t) => t.copy()?,
             null => { return Ok(rows); },
         };
@@ -366,18 +437,19 @@ fn pragmaRows(
 
 /// PRAGMA.
 fn executePragma(stmt: borrow PragmaStmt, db: borrow mut Session) -> Result<QueryResult, SqliteError> {
+    let name = stmt.name.name.view();
+    if (pragmaColumns(name) is Some(columns)) {
+        // The schema, if one is written, is known: the statement's database was found by it (statementDatabase).
+        let schema: ByteStringView? = match (borrow stmt.name.schema) {
+            Some(s) => s.view(),
+            null => null,
+        };
+        return Ok(QueryResult { columns: namesOf(columns)?, rows: pragmaRows(name, borrow stmt.value, schema, db)? });
+    }
     if (borrow stmt.name.schema is Some(schema)) {
         if (!schema.view().equalsIgnoreAsciiCase("main")) {
             return Err(namedError("unknown database ", schema.view()));
         }
-    }
-    let name = stmt.name.name.view();
-    if (pragmaColumns(name) is Some(columns)) {
-        var argument: ByteString? = null;
-        if (borrow stmt.value is Some(v)) {
-            argument = v.clone()?;
-        }
-        return Ok(QueryResult { columns: namesOf(columns)?, rows: pragmaRows(name, argument, db)? });
     }
     var setTo: i64? = null;
     var setText: ByteStringView = "";
@@ -433,7 +505,10 @@ fn executePragma(stmt: borrow PragmaStmt, db: borrow mut Session) -> Result<Quer
                     "delete" | "truncate" | "persist" | "memory" | "off" => true,
                     _ => false,
                 };
-                if (wanted.view() == "wal" && !db.pager.inWalMode()) {
+                // A shared in-memory database stays out of WAL mode, as SQLite's memory databases do (decision
+                // 0001): its -wal and -shm would be files every connection removes.
+                let shared = db.active < db.databaseLeases.length && db.databaseLeases[db.active].isSome();
+                if (wanted.view() == "wal" && !db.pager.inWalMode() && !shared) {
                     if (db.inTransaction) {
                         return Err(sqlError("cannot change into wal mode from within a transaction"));
                     }

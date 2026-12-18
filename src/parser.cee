@@ -785,7 +785,12 @@ struct Parser {
                         kind: JoinKind.Comma,
                         natural: false,
                         item: FromItem.TableFunction(
-                            TableFunctionSource { name: ByteString.create(), args: Vector<Expr>.create(), alias: null },
+                            TableFunctionSource {
+                                schema: null,
+                                name: ByteString.create(),
+                                args: Vector<Expr>.create(),
+                                alias: null,
+                            },
                         ),
                         constraint: JoinConstraint.None, group: 0, groupOn: null,
                     },
@@ -818,7 +823,12 @@ struct Parser {
             kind: JoinKind.Comma,
             natural: false,
             item: FromItem.TableFunction(
-                TableFunctionSource { name: ByteString.create(), args: Vector<Expr>.create(), alias: null },
+                TableFunctionSource {
+                    schema: null,
+                    name: ByteString.create(),
+                    args: Vector<Expr>.create(),
+                    alias: null,
+                },
             ),
             constraint: JoinConstraint.None,
             group: 0,
@@ -829,7 +839,12 @@ struct Parser {
     private fn fromClause(borrow mut this) -> Result<FromClause, SqliteError> {
         var clause = FromClause {
             source: FromItem.TableFunction(
-                TableFunctionSource { name: ByteString.create(), args: Vector<Expr>.create(), alias: null },
+                TableFunctionSource {
+                    schema: null,
+                    name: ByteString.create(),
+                    args: Vector<Expr>.create(),
+                    alias: null,
+                },
             ),
             joins: Vector<Join>.create(),
         };
@@ -918,22 +933,31 @@ struct Parser {
             return Ok(FromItem.Subquery(Box.create(SubquerySource { select: select, alias: this.alias()? })?));
         }
         let name = this.qualifiedName()?;
-        // A table-valued function: name(arguments), such as pragma_table_info('t').
-        if (name.schema.isNull() && this.acceptOp("(")) {
+        // A table-valued function: name(arguments), such as pragma_table_info('t'). A schema before it is kept
+        // for messages only: SQLite reads an eponymous virtual table (pragma_*, json_each) from no schema, so
+        // `aux.pragma_table_info('t')` is main's t, as there.
+        if (this.acceptOp("(")) {
             var args = Vector<Expr>.create();
             if (!this.isOp(")")) {
                 args = this.exprList()?;
             }
             this.expectOp(")")?;
             return Ok(
-                FromItem.TableFunction(TableFunctionSource { name: name.name, args: args, alias: this.alias()? }),
+                FromItem.TableFunction(
+                    TableFunctionSource { schema: name.schema, name: name.name, args: args, alias: this.alias()? },
+                ),
             );
         }
         // A pragma function may be written without parentheses.
-        if (name.schema.isNull() && name.name.length() > 7 && name.name.view().startsWithIgnoreAsciiCase("pragma_")) {
+        if (name.name.length() > 7 && name.name.view().startsWithIgnoreAsciiCase("pragma_")) {
             return Ok(
                 FromItem.TableFunction(
-                    TableFunctionSource { name: name.name, args: Vector<Expr>.create(), alias: this.alias()? },
+                    TableFunctionSource {
+                        schema: name.schema,
+                        name: name.name,
+                        args: Vector<Expr>.create(),
+                        alias: this.alias()?,
+                    },
                 ),
             );
         }

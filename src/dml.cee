@@ -1366,6 +1366,7 @@ fn matchingRows(
         }
     }
     while (cursor.next(mut db.pager)? is Some(row)) {
+        db.checkInterrupt()?;
         loadTableRow(borrow writer.read, row.rowId, row.columns, mut frame.slots[writer.slot])?;
         if (writer.read.generated.length != 0) {
             computeGenerated(borrow writer.read, writer.slot, frame, db)?;
