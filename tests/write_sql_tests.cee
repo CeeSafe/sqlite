@@ -945,7 +945,7 @@ fn pragmaFunctionsTakeASchema() -> Result<void, TestFailure> {
     // a schema before an eponymous virtual table; the hidden columns `arg` and `schema` hold the arguments.
     freshPath("out/pragma-schema-aux-theirs.db");
     freshPath("out/pragma-schema-aux-ours.db");
-    return sameSessionWith("pragma-schema", """
+    sameSessionWith("pragma-schema", """
         CREATE TABLE t(x INT PRIMARY KEY, y TEXT DEFAULT 'd')
         CREATE TABLE only_main(q)
         CREATE INDEX only_main_q ON only_main(q)
@@ -1004,5 +1004,11 @@ fn pragmaFunctionsTakeASchema() -> Result<void, TestFailure> {
         PRAGMA main.index_xinfo(only_main_q)
         PRAGMA table_info(only_aux)
         PRAGMA nosuch.table_info(t)
-        """, "out/pragma-schema-aux-theirs.db", "out/pragma-schema-aux-ours.db");
+        """, "out/pragma-schema-aux-theirs.db", "out/pragma-schema-aux-ours.db")?;
+    // sqlite_schema keeps each CREATE without its schema (`CREATE TABLE p(…)` for `CREATE TABLE aux.p(…)`), as
+    // SQLite does: a kept `aux.p` is a malformed schema to sqlite3.
+    Check.equalText("ok\n", askSqlite("out/pragma-schema-aux-ours.db", "PRAGMA integrity_check")?.view())?;
+    let query = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+    Check.equalText(askSqlite("out/pragma-schema-aux-theirs.db", query)?.view(), askSqlite("out/pragma-schema-aux-ours.db", query)?.view())?;
+    return Ok();
 }

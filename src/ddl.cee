@@ -31,7 +31,12 @@ fn addSchemaRow<N: TextView, M: TextView, P: TextView>(
     values.push(SqliteValue.ofText(name)?)?;
     values.push(SqliteValue.ofText(table)?)?;
     values.push(SqliteValue.Integer(root as i64))?;
-    values.push(if (sql is Some(s)) SqliteValue.ofText(s)? else SqliteValue.Null)?;
+    if (sql is Some(s)) {
+        let stored = storedSql(s)?;
+        values.push(SqliteValue.ofText(stored.view())?)?;
+    } else {
+        values.push(SqliteValue.Null)?;
+    }
     let rowId = (lastRowid(mut db.pager, 1)? ?? 0) + 1;
     var op = Vector<TableOp>.create();
     op.push(TableOp { rowId: rowId, record: Record.encodeIn(values.view(), db.pager.textEncoding)? })?;
@@ -165,6 +170,37 @@ fn writtenObjectName(sql: ByteStringView, name: ByteStringView) -> ByteString {
         break;
     }
     return ownedName(name);
+}
+
+/// The text sqlite_schema keeps for a CREATE: the statement without the schema before the object's name, as
+/// SQLite keeps it (sqlite3EndTable, sqlite3CreateIndex and sqlite3FinishTrigger write from the name's token on).
+/// `CREATE TABLE aux.t(x)` is kept in aux as `CREATE TABLE t(x)`; SQLite reads a kept `aux.t` as a malformed schema.
+fn storedSql(sql: ByteStringView) -> Result<ByteString, SqliteError> {
+    let tokens = match (Tokenizer.tokenize(sql)) {
+        Ok(t) => t,
+        Err(_) => { return Ok(ownedText(sql)?); }
+    };
+    for (i in 0..tokens.length) {
+        let t = borrow tokens[i];
+        if (!(t.isWord("TABLE") || t.isWord("INDEX") || t.isWord("VIEW") || t.isWord("TRIGGER"))) {
+            continue;
+        }
+        var at = i + 1;
+        if (at < tokens.length && tokens[at].isWord("IF")) {
+            at += 3;
+        }
+        if (at + 2 < tokens.length && tokens[at + 1].isOp(".")) {
+            let cut = tokens[at].offset;
+            let resume = tokens[at + 2].offset;
+            if (cut <= resume && resume <= sql.length()) {
+                var kept = ownedText(sql.slice(0, cut))?;
+                kept.append(sql.slice(resume, sql.length()))?;
+                return Ok(kept);
+            }
+        }
+        break;
+    }
+    return Ok(ownedText(sql)?);
 }
 
 fn ownedName(name: ByteStringView) -> ByteString => ownedText(name).ok() ?? ByteString.create();
