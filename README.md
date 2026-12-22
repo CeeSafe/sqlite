@@ -973,3 +973,7 @@ seek 3 against 316 (and a covering range seek 29 ms against 118 for the same see
 covering scan of an index 227 against the table's 565, `ORDER BY c LIMIT 10` (and DESC, and
 `ORDER BY id DESC`) under 1 against about 320, `WHERE a = 3 ORDER BY c` 3 against 489; `flag = 1 AND c > 19990`
 takes 307 ms through `flag`'s index without statistics (as SQLite would choose) and 2 ms after ANALYZE.
+
+## License
+
+This package is licensed under the GNU General Public License, version 2 only ([COPYING](COPYING)).
