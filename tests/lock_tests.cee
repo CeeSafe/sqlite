@@ -89,6 +89,18 @@ fn isLocked(result: borrow Result<SqliteValue?, SqliteError>) -> bool => match (
     _ => false,
 };
 
+/// How long sqlite3 holds its lock in the tests of a busy timeout, in seconds: long enough that a CI machine's pause of
+/// a second or two isn't taken for a wait until the lock's end.
+const LOCK_HELD: StringView = "5";
+
+/// Checks that a wait of a 200 ms busy timeout ended with it, well before `LOCK_HELD`.
+fn waitedItsTimeout(waited: u64) -> Result<void, TestFailure> {
+    if (waited >= 190 && waited < 4500) {
+        return Ok();
+    }
+    return Check.fail(String.format($"a busy timeout of 200 ms took {waited} ms")!.view());
+}
+
 /// While sqlite3 holds BEGIN EXCLUSIVE this engine cannot read: at once with no busy timeout, after the timeout
 /// with one, and as soon as sqlite3 commits with a timeout long enough. It then sees sqlite3's commit.
 @test
@@ -99,7 +111,7 @@ fn locksSqliteHoldingExclusiveMakesThisEngineWait() -> Result<void, TestFailure>
     var connection = Connection.open(path)!;
     Check.isTrue(rowsOfT(mut connection)! is Some(SqliteValue.Integer(1)), "the fixture's row")?;
     let touch = shellTouch(marker);
-    let sleep = shellSleep("1.5");
+    let sleep = shellSleep(LOCK_HELD);
     let shell = sqliteInBackground(
         path,
         ["BEGIN EXCLUSIVE", "INSERT INTO t VALUES (2)", touch.view(), sleep.view(), "COMMIT"][..],
@@ -110,7 +122,7 @@ fn locksSqliteHoldingExclusiveMakesThisEngineWait() -> Result<void, TestFailure>
     let start = Timer.now();
     Check.isTrue(isLocked(borrow rowsOfT(mut connection)), "a short timeout runs out")?;
     let waited = Timer.now() - start;
-    Check.isTrue(waited >= 190 && waited < 1400, "the wait is the busy timeout")?;
+    waitedItsTimeout(waited)?;
     connection.setBusyTimeout(10000);
     Check.isTrue(rowsOfT(mut connection)! is Some(SqliteValue.Integer(2)), "a long timeout outlasts the lock")?;
     Check.isTrue(shell.join() == 0, "the shell committed")?;
@@ -135,7 +147,7 @@ fn locksOpeningWaitsForItsBusyTimeout() -> Result<void, TestFailure> {
         let readOnly = round == 1;
         lockFixture(path, marker)?;
         let touch = shellTouch(marker);
-        let sleep = shellSleep("1.5");
+        let sleep = shellSleep(LOCK_HELD);
         let shell = sqliteInBackground(
             path,
             ["BEGIN EXCLUSIVE", "INSERT INTO t VALUES (2)", touch.view(), sleep.view(), "COMMIT"][..],
@@ -146,7 +158,7 @@ fn locksOpeningWaitsForItsBusyTimeout() -> Result<void, TestFailure> {
         let start = Timer.now();
         Check.isTrue(openIsLocked(openedWaiting(path, readOnly, 200)), "a short timeout runs out")?;
         let waited = Timer.now() - start;
-        Check.isTrue(waited >= 190 && waited < 1400, "the wait is the busy timeout")?;
+        waitedItsTimeout(waited)?;
         var connection = openedWaiting(path, readOnly, 10000)!;
         Check.isTrue(rowsOfT(mut connection)! is Some(SqliteValue.Integer(2)), "opened after sqlite3's commit")?;
         let none = Params.create();
