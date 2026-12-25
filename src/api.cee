@@ -310,29 +310,27 @@ public struct Connection {
 
     public fn rollback(borrow mut this) -> Result<void, SqliteError> => this.executeScript("ROLLBACK");
 
+    /// BEGIN, as a `Transaction` that the compiler does not let the program forget: see there. An error when a
+    /// transaction is open already, as SQLite's BEGIN.
+    public fn beginTransaction(borrow mut this) -> Result<Transaction, SqliteError> {
+        this.begin()?;
+        return Ok(Transaction { connection: this });
+    }
+
     /// Runs `work` in a transaction: it commits when `work` returns Ok, and rolls back when it returns an error
     /// (or when the commit fails), giving that error.
     public fn transaction<T: Send>(
         borrow mut this,
         work: borrow fn(borrow mut Connection) -> Result<T, SqliteError>,
     ) -> Result<T, SqliteError> {
-        this.begin()?;
-        match (work(this)) {
+        var t = this.beginTransaction()?;
+        match (work(t.get())) {
             Ok(value) => {
-                match (this.commit()) {
-                    Ok() => { return Ok(value); }
-                    Err(e) => {
-                        if (this.session.inTransaction) {
-                            let _ = this.rollback();
-                        }
-                        return Err(e);
-                    }
-                }
+                t.commit()?;
+                return Ok(value);
             }
             Err(e) => {
-                if (this.session.inTransaction) {
-                    let _ = this.rollback();
-                }
+                let _ = t.rollback();
                 return Err(e);
             }
         }
@@ -427,4 +425,53 @@ public struct Connection {
     /// Runs one statement; the session takes and releases the file's locks.
     fn runOne(borrow mut this, sql: ByteStringView, values: Slice<SqliteValue>) -> Result<QueryResult, SqliteError> =>
         this.session.queryText(sql, values);
+}
+
+/// An open transaction, from `Connection.beginTransaction`. It is `@linear`: a function that has one must end it with
+/// `commit` or `rollback` on every way out, `?` and `return` included, or the compiler refuses it (N0377). So the work,
+/// with as many `?` as it likes, goes in a function that borrows the connection or the transaction:
+///
+/// ```ceesafe
+/// fn move100(db: borrow mut Connection) -> Result<void, SqliteError> {
+///     var t = db.beginTransaction()?;
+///     let done = work(t.get());
+///     let ended = if (done is Ok(_)) t.commit() else t.rollback();
+///     done?;
+///     return ended;
+/// }
+/// ```
+///
+/// `Connection.transaction(work)` does the same for work that is one closure. While a `Transaction` lives, its
+/// connection is reached through it alone.
+@linear
+public struct Transaction<region r> {
+    connection: borrow mut(r) Connection;
+
+    /// The connection, to run statements in the transaction.
+    public fn get(borrow mut this) -> borrow mut Connection => this.connection;
+
+    /// COMMIT. A commit that fails is rolled back and gives its error, `SqliteError.Busy` among them, since nothing is
+    /// left to try it again with: a program that wants to retry the commit uses `begin` and `commit`. It is an error,
+    /// as in SQLite, if the transaction is over already: a statement ended it, or an error that rolls back.
+    public fn commit(this) -> Result<void, SqliteError> {
+        let Transaction { connection } = this;
+        match (connection.commit()) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                if (connection.inTransaction()) {
+                    let _ = connection.rollback();
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    /// ROLLBACK; nothing if the transaction is over already.
+    public fn rollback(this) -> Result<void, SqliteError> {
+        let Transaction { connection } = this;
+        if (!connection.inTransaction()) {
+            return Ok();
+        }
+        return connection.rollback();
+    }
 }
