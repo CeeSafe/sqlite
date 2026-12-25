@@ -1328,7 +1328,9 @@ struct WritablePager {
 
     /// Puts the database in WAL mode: the header's format numbers become 2, in a commit of its own (through the
     /// rollback journal, under EXCLUSIVE); then the connection holds SHARED, opens the log and the wal-index, and
-    /// goes on in a read transaction on them.
+    /// goes on in a read transaction on them. When another connection is setting those up, every lock goes, and the
+    /// next transaction opens them, with its busy timeout, as SQLite's does: the change is made, so that "database
+    /// is locked" is said only of one that is not. `inWalMode` is false until then.
     fn enterWalMode(borrow mut this) -> Result<void, SqliteError> {
         if (this.walMode) {
             return Ok();
@@ -1342,7 +1344,7 @@ struct WritablePager {
         this.seen = null;
         let started = this.startWal()?;
         if (started.isNull()) {
-            return Err(busyError());
+            this.unlockAll();
         }
         return Ok();
     }

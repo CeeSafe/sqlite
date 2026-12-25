@@ -484,3 +484,47 @@ fn appendsToALogSqliteLeft() -> Result<void, TestFailure> {
     )?;
     return Ok();
 }
+
+/// Turning WAL on ends with the change in the file, and the next statement opens the log, as in SQLite: another
+/// connection that is setting up the `-shm` at that moment, here for good, has the next statement wait or fail, and
+/// never the PRAGMA, which would say "database is locked" of a change that is made.
+@test
+fn walModeIsOnWhileAnotherConnectionSetsUpTheIndex() -> Result<void, TestFailure> {
+    let ours = "out/wal-enter-ours.sqlite";
+    let theirs = "out/wal-enter-theirs.sqlite";
+    for (path in [ours, theirs]) {
+        freshWalPath(path);
+        let _ = askSqlite(path, "CREATE TABLE t(v); INSERT INTO t VALUES (1)")?;
+    }
+    let theirIndex = withSuffix(theirs, "-shm")!;
+    var held = File.openOrCreate(theirIndex.view())!;
+    Check.isTrue(held.tryLock(FileLock.Exclusive, SHM_DMS, 1)!, "the test sets up sqlite3's index")?;
+    Check.equalText("wal\n", theirAnswerTo(theirs, ["PRAGMA journal_mode = WAL"][..]).view())?;
+    // After tries of its own, sqlite3 words this one "locking protocol".
+    let refused = theirAnswerTo(theirs, ["SELECT v FROM t"][..]);
+    Check.isTrue(refused.view().startsWith("error: "), "sqlite3's next statement opens the log")?;
+
+    let index = withSuffix(ours, "-shm")!;
+    var shm = File.openOrCreate(index.view())!;
+    var connection = Connection.open(ours)!;
+    Check.isTrue(shm.tryLock(FileLock.Exclusive, SHM_DMS, 1)!, "the test sets up the index")?;
+    let none = Params.create();
+    let on = match (connection.scalar("PRAGMA journal_mode = WAL", borrow none)) {
+        Ok(Some(SqliteValue.Text(mode))) => mode.view().equals("wal"),
+        _ => false,
+    };
+    Check.isTrue(on, "WAL mode is on")?;
+    Check.isTrue(
+        isLocked(borrow connection.scalar("SELECT v FROM t", borrow none)),
+        "the next statement opens the log",
+    )?;
+    shm.unlock(SHM_DMS, 1)!;
+    Check.isTrue(rowsOfT(mut connection)! is Some(SqliteValue.Integer(1)), "and does when it can")?;
+    connection.executeScript("INSERT INTO t VALUES (2)")!;
+    Check.isTrue(logLength(ours) > 0, "the commit is in the log")?;
+    Check.equalText(
+        "wal|2\n",
+        theirAnswer(ours, "SELECT journal_mode, (SELECT count(*) FROM t) FROM pragma_journal_mode").view(),
+    )?;
+    return expectIntact(ours);
+}
