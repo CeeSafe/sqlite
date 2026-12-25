@@ -415,6 +415,92 @@ fn transactionsCommitOrRollBack() -> Result<void, TestFailure> {
     return expectIntact(path);
 }
 
+/// Inserts 1, then `second`, in a transaction that its own code ends.
+fn insertBoth(connection: borrow mut Connection, second: StringView) -> Result<void, SqliteError> {
+    var t = connection.beginTransaction()?;
+    let done = insertOneAnd(t.get(), second);
+    let ended = if (done is Ok(_)) t.commit() else t.rollback();
+    done?;
+    return ended;
+}
+
+fn insertOneAnd(connection: borrow mut Connection, second: StringView) -> Result<void, SqliteError> {
+    connection.executeScript("INSERT INTO t VALUES (1)")?;
+    return connection.executeScript(second);
+}
+
+@test
+fn aTransactionValueCommitsOrRollsBack() -> Result<void, TestFailure> {
+    let path = "out/api-transaction-value.db";
+    freshPath(path);
+    var connection = Connection.open(path)!;
+    connection.executeScript("CREATE TABLE t(v)")!;
+    insertBoth(mut connection, "INSERT INTO t VALUES (2)")!;
+    Check.isTrue(!connection.inTransaction(), "committed")?;
+    Check.equalText("1,2\n", askSqlite(path, "SELECT group_concat(v) FROM t")?.view())?;
+    Check.isTrue(insertBoth(mut connection, "INSERT INTO nosuch VALUES (3)").isErr(), "the work's error")?;
+    Check.isTrue(!connection.inTransaction(), "rolled back")?;
+    Check.equalText("1,2\n", askSqlite(path, "SELECT group_concat(v) FROM t")?.view())?;
+    // No transaction in a transaction.
+    connection.begin()!;
+    match (connection.beginTransaction()) {
+        Ok(t) => {
+            let _ = t.rollback();
+            return Check.fail("a transaction in a transaction");
+        }
+        Err(_) => {}
+    }
+    Check.isTrue(connection.inTransaction(), "the first is still open")?;
+    connection.rollback()!;
+    return expectIntact(path);
+}
+
+@test
+fn aTransactionValueThatIsOver() -> Result<void, TestFailure> {
+    let path = "out/api-transaction-over.db";
+    freshPath(path);
+    var connection = Connection.open(path)!;
+    connection.executeScript("CREATE TABLE t(v INTEGER PRIMARY KEY)")!;
+    // Ended by a statement: nothing to roll back, and a commit is SQLite's error.
+    var first = connection.beginTransaction()!;
+    first.get().executeScript("INSERT INTO t VALUES (1); COMMIT")!;
+    first.rollback()!;
+    var second = connection.beginTransaction()!;
+    second.get().executeScript("ROLLBACK")!;
+    Check.isTrue(second.commit().isErr(), "nothing to commit")?;
+    // Ended by an error that rolls back.
+    var third = connection.beginTransaction()!;
+    third.get().executeScript("INSERT INTO t VALUES (2)")!;
+    let conflict = third.get().executeScript("INSERT OR ROLLBACK INTO t VALUES (1)");
+    third.rollback()!;
+    Check.isTrue(conflict.isErr(), "the conflict")?;
+    Check.isTrue(!connection.inTransaction(), "over")?;
+    Check.equalText("1\n", askSqlite(path, "SELECT group_concat(v) FROM t")?.view())?;
+    return expectIntact(path);
+}
+
+@test
+fn aCommitThatFailsIsRolledBack() -> Result<void, TestFailure> {
+    let path = "out/api-transaction-busy.db";
+    freshPath(path);
+    var writer = Connection.open(path)!;
+    var reader = Connection.open(path)!;
+    let none = Params.create();
+    writer.executeScript("CREATE TABLE t(v); INSERT INTO t VALUES (1)")!;
+    reader.begin()!;
+    let _ = reader.query("SELECT * FROM t", borrow none)!;
+    var t = writer.beginTransaction()!;
+    let inserted = t.get().executeScript("INSERT INTO t VALUES (2)");
+    let ended = t.commit();
+    Check.isTrue(inserted.isOk(), "one writer beside a reader")?;
+    Check.isTrue(ended is Err(SqliteError.Busy(_)), "the reader holds the commit back")?;
+    Check.isTrue(!writer.inTransaction(), "rolled back")?;
+    reader.commit()!;
+    insertBoth(mut writer, "INSERT INTO t VALUES (3)")!;
+    Check.equalText("1,1,3\n", askSqlite(path, "SELECT group_concat(v) FROM t")?.view())?;
+    return expectIntact(path);
+}
+
 @test
 fn closingInsideATransactionRollsBack() -> Result<void, TestFailure> {
     let path = "out/api-close.db";

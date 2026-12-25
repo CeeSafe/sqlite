@@ -39,7 +39,7 @@ pure-managed C# engine `CosmoNova.Engine.Sqlite` from CosmoStack.
 | VACUUM, ANALYZE, REINDEX | (refused by the C#) | `vacuum.cee`, `analyze.cee` | done, with VACUUM INTO |
 | TEMP tables, ATTACH | (refused by the C#) | `session.cee` (databases), `select.cee` (names) | done: TEMP tables, views, indexes and triggers (on any database's tables), ATTACH and DETACH, schema-qualified names, SQLite's search order, `database_list` |
 | WAL | `Storage/Wal*`, `Shm*` | `wal.cee`, `walindex.cee`, `pagerw.cee`, `pragma.cee` | done: logs read (either checksum byte order) and written with SQLite's salts and checksums, damaged tails ignored as SQLite ignores them, `journal_mode` WAL and DELETE, `wal_checkpoint` (all four modes, waiting for readers as SQLite's do), `wal_autocheckpoint`; the `-shm` wal-index shared with other connections and sqlite3 as wal.c and os_unix.c share it (header copies, hash tables, read marks, checkpoint information, the `-shm` locks and DMS, recovery), so readers run beside a writer; the last connection to close checkpoints the log and removes it and the `-shm`; a `-shm` that cannot be written mapped read-only or replaced by an index in memory (readonly_shm); on POSIX hosts and Windows, with each one's locks (see Limits) |
-| Connection, command, transaction | `SqliteConnection`, `SqliteCommand`, `SqliteTransaction`, `EngineGlue` | `api.cee`, `params.cee` | done: `Connection` with `execute`, `query`, `scalar`, `executeScript`, `begin`/`commit`/`rollback` and `transaction(work)`; `Connection.openReadOnly` (SQLITE_OPEN_READONLY), and files that can only be read opened for reading; `Params` bound by SQLite's rules; results materialised (see below) |
+| Connection, command, transaction | `SqliteConnection`, `SqliteCommand`, `SqliteTransaction`, `EngineGlue` | `api.cee`, `params.cee` | done: `Connection` with `execute`, `query`, `scalar`, `executeScript`, `begin`/`commit`/`rollback`, `transaction(work)` and `beginTransaction()` with a `Transaction` that must be ended; `Connection.openReadOnly` (SQLITE_OPEN_READONLY), and files that can only be read opened for reading; `Params` bound by SQLite's rules; results materialised (see below) |
 | Connection pool | `SqliteConnectionPool`, `SharedStore` | `pool.cee` | done: shareable across threads (`Arc<ConnectionPool>`), connections kept apart by the file locks, rolled back on return, a full pool waited for up to the busy timeout; no `:memory:`, but a shared in-memory database (`file:NAME?mode=memory&cache=shared`) |
 | Scripts | `SqliteScript` | `script.cee` | done: `splitScript`/`splitStatements` end statements where sqlite3_complete does |
 | PostgreSQL wire front end, daemon, CLI | `CosmoNova.Engine.Sqlite.PgWire`, `CosmoSqliteD`, `.Cli` | `pgwire/`, `daemon/`, `cli/` (packages of their own) | done: a sqlite3-like shell (prompts at a terminal, list, csv, line and column modes, `.headers`, `.tables`, `.schema`, `.read`, `.bail`, sqlite3's error messages and exit status), and a PostgreSQL protocol 3.0 server (simple and extended query, binary formats, portal suspension, cleartext password or trust) with a pool per database; see "Front ends" |
@@ -672,8 +672,11 @@ Choices where the C# concept does not fit CeeSafe:
   loop and recursive step; waits for another connection's lock (the busy timeout) are not interrupted.
 - **Lifetimes.** There is no IDisposable: a `Connection` closes when it is dropped (rolling back), and `close()`
   says whether that rollback worked. A `PooledConnection` gives its connection back when dropped.
-  `transaction(work)` takes a function rather than handing out a transaction object, so a transaction cannot
-  outlive its scope or be forgotten open.
+  A transaction cannot be forgotten open: `transaction(work)` takes a function, and `beginTransaction()` gives a
+  `Transaction`, which is `@linear` (CeeSafe's ADR 0443), so the compiler refuses a function that leaves without its
+  `commit` or `rollback`, also through a `?`. The connection is reached through its `get()` meanwhile. A commit that
+  fails is rolled back; `begin`, `commit` and `rollback` stay for a program that retries one. There is no async
+  `Transaction` yet.
 - **Async code** (`src/async.cee`, decision 0002, `tests/async_tests.cee`): the engine is in-process and
   synchronous (the C#'s async methods ran synchronously too), and async code calls it through a thin layer.
   `AsyncConnection` (`open`, `openWaiting`, `openReadOnly`, `of`, `intoBlocking`, and `execute`, `query`, `scalar`,
