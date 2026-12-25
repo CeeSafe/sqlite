@@ -499,6 +499,7 @@ fn executePragma(stmt: borrow PragmaStmt, db: borrow mut Session) -> Result<Quer
             // (truncate, persist, memory, off) are taken as delete; an unknown name changes nothing. Inside a
             // transaction the mode cannot change into or out of WAL: SQLite says so, unless the transaction has
             // written, when it answers with the mode in force.
+            var entered = false;
             if (stmt.value.isSome() && !(db.inTransaction && db.pager.hasChanges())) {
                 let wanted = asciiLower(setText)?;
                 let rollback = match (wanted.view()) {
@@ -513,6 +514,7 @@ fn executePragma(stmt: borrow PragmaStmt, db: borrow mut Session) -> Result<Quer
                         return Err(sqlError("cannot change into wal mode from within a transaction"));
                     }
                     db.pager.enterWalMode()?;
+                    entered = true;
                 } else if (rollback && db.pager.inWalMode()) {
                     if (db.inTransaction) {
                         return Err(sqlError("cannot change out of wal mode from within a transaction"));
@@ -520,7 +522,7 @@ fn executePragma(stmt: borrow PragmaStmt, db: borrow mut Session) -> Result<Quer
                     db.pager.leaveWalMode()?;
                 }
             }
-            rows.push(textRow(if (db.pager.inWalMode()) "wal" else "delete")?)?;
+            rows.push(textRow(if (entered || db.pager.inWalMode()) "wal" else "delete")?)?;
         }
         "wal_checkpoint" => {
             // PASSIVE copies what readers allow; FULL also waits for the writer's lock and the readers, RESTART

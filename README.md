@@ -530,6 +530,10 @@ The port fixes what was wrong in the source instead of copying it. Each item has
   longer a polling loop that spun a core). Opening reads the file under a lock too, so `open` and `openReadOnly` fail
   at once while another connection commits; `openWaiting(path, ms)` and `openReadOnlyWaiting(path, ms)` open with the
   busy timeout already set, and wait (`locksOpeningWaitsForItsBusyTimeout`).
+  `PRAGMA journal_mode = WAL` waits for another connection that writes, or that turns WAL on at the same moment;
+  SQLite's fails at once there, whatever its busy timeout. In both, one that fails has changed nothing: when
+  another connection is setting up the `-shm`, the PRAGMA is done, and the next statement waits for it
+  (`walModeIsOnWhileAnotherConnectionSetsUpTheIndex`).
 - **`:memory:` is a database of the connection's own**, as in SQLite, not a file of that name: here a private file
   removed when the connection closes (the C# shared one in-memory database among every `:memory:` connection).
   SQLite's in-memory URIs are taken (decision 0001); other `file:` URIs are refused.
