@@ -252,13 +252,7 @@ fn aFrameWithOtherSaltsEndsTheLog() -> Result<void, TestFailure> {
 fn framesAfterABadOneAreIgnored() -> Result<void, TestFailure> {
     // A byte of the first transaction's first frame is changed: neither transaction is seen, though the second's
     // frames are whole.
-    return sameAfterDamage(
-        "out/wal-torn-early.sqlite",
-        4 * PAGE_FRAME - 200,
-        0x10,
-        0,
-        "1|1\n2|2\n2999|2999\n3000|3000\n",
-    );
+    return sameAfterDamage("out/wal-torn-early.sqlite", 4 * PAGE_FRAME - 200, 0x10, 0, "1|1\n2|2\n2999|2999\n3000|3000\n");
 }
 
 @test
@@ -468,10 +462,7 @@ fn anUncommittedTransactionLeavesNothingInTheLog() -> Result<void, TestFailure> 
         // The session ends without COMMIT.
     }
     Check.equalU64(before, logLength(path))?;
-    Check.equalText(
-        "ok\n2500\nonly in the log\n",
-        askSqlite(path, "PRAGMA integrity_check; SELECT count(*) FROM t; SELECT x FROM u")?.view(),
-    )?;
+    Check.equalText("ok\n2500\nonly in the log\n", askSqlite(path, "PRAGMA integrity_check; SELECT count(*) FROM t; SELECT x FROM u")?.view())?;
     return Ok();
 }
 
@@ -489,10 +480,7 @@ fn appendsToALogSqliteLeft() -> Result<void, TestFailure> {
     Check.isTrue(logLength(path) > before, "the commits were appended")?;
     Check.equalText(
         "ok\n2\n-4899\n",
-        askSqliteKeepingLog(
-            path,
-            "PRAGMA integrity_check; SELECT count(*) FROM u; SELECT sum(n) FROM t WHERE id < 50",
-        )?.view(),
+        askSqliteKeepingLog(path, "PRAGMA integrity_check; SELECT count(*) FROM u; SELECT sum(n) FROM t WHERE id < 50")?.view(),
     )?;
     return Ok();
 }
