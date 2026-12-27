@@ -983,4 +983,5 @@ takes 307 ms through `flag`'s index without statistics (as SQLite would choose) 
 
 ## License
 
-This package is licensed under the GNU General Public License, version 2 only ([COPYING](COPYING)).
+This package is licensed under the MIT licence ([LICENSE](LICENSE)). The parts ported from SQLite (`datetime.cee`,
+`json.cee`, `printf.cee` and the others that say so) come from public-domain code.
